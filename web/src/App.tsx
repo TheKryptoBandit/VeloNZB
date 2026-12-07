@@ -1,0 +1,937 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Activity,
+  Clock,
+  Command,
+  Download,
+  FileUp,
+  Filter,
+  History as HistoryIcon,
+  KeyRound,
+  LogOut,
+  Palette,
+  Pause,
+  Play,
+  Plus,
+  Server,
+  Settings as SettingsIcon,
+  Terminal,
+  Wifi,
+  WifiOff,
+  Zap,
+} from 'lucide-react';
+import { api, getStoredApiKey, setStoredApiKey } from './api/client';
+import type {
+  AuthStatus,
+  CategoryConfig,
+  HistoryRecord,
+  JobView,
+  LogEntry,
+  PageId,
+  ServerRuntimeStats,
+  SystemInfo,
+  TelemetrySnapshot,
+  UiPreferences,
+} from './api/types';
+import { AddNzbModal } from './components/AddNzbModal';
+import { CommandPalette } from './components/CommandPalette';
+import { LogDrawer } from './components/LogDrawer';
+import { PasswordPromptHost, type PasswordPromptItem } from './components/PasswordPromptHost';
+import { ToastHost, type ToastItem } from './components/ToastHost';
+import { Automation } from './pages/Automation';
+import { Customize } from './pages/Customize';
+import { Dashboard } from './pages/Dashboard';
+import { History } from './pages/History';
+import { Queue } from './pages/Queue';
+import { Rules } from './pages/Rules';
+import { Servers } from './pages/Servers';
+import { Settings } from './pages/Settings';
+import {
+  applyUiPrefsToDom,
+  loadLocalUiPrefs,
+  mergeUiPrefs,
+  saveLocalUiPrefs,
+  THEME_PRESETS,
+} from './store/theme';
+import { formatSpeed } from './utils/format';
+
+const NAV_ITEMS: { id: PageId; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
+  { id: 'dashboard', label: 'Dashboard', icon: Activity },
+  { id: 'queue', label: 'Queue', icon: Download },
+  { id: 'history', label: 'History', icon: HistoryIcon },
+  { id: 'servers', label: 'Servers', icon: Server },
+  { id: 'rules', label: 'Rules', icon: Filter },
+  { id: 'automation', label: 'Automation', icon: Clock },
+  { id: 'customize', label: 'Customize', icon: Palette },
+  { id: 'settings', label: 'Settings', icon: SettingsIcon },
+];
+
+export const App: React.FC = () => {
+  const [page, setPage] = useState<PageId>('dashboard');
+  const [prefs, setPrefs] = useState<UiPreferences>(() => {
+    const initial = loadLocalUiPrefs();
+    applyUiPrefsToDom(initial);
+    return initial;
+  });
+  const [authNeeded, setAuthNeeded] = useState(false);
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [loginMode, setLoginMode] = useState<'password' | 'apikey'>('password');
+  const [loginUser, setLoginUser] = useState('admin');
+  const [loginPass, setLoginPass] = useState('');
+  const [loginError, setLoginError] = useState('');
+  const [authInput, setAuthInput] = useState(getStoredApiKey());
+  const [passwordPrompts, setPasswordPrompts] = useState<PasswordPromptItem[]>([]);
+  const desktopNotifRef = useRef(prefs.desktopNotifications);
+  desktopNotifRef.current = prefs.desktopNotifications;
+
+  const [wsConnected, setWsConnected] = useState(false);
+  const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
+  const [telemetry, setTelemetry] = useState<TelemetrySnapshot | null>(null);
+  const [telemetryHistory, setTelemetryHistory] = useState<TelemetrySnapshot[]>([]);
+  const [queue, setQueue] = useState<JobView[]>([]);
+  const [recentHistory, setRecentHistory] = useState<HistoryRecord[]>([]);
+  const [historySignal, setHistorySignal] = useState(0);
+  const [servers, setServers] = useState<ServerRuntimeStats[]>([]);
+  const [categories, setCategories] = useState<CategoryConfig[]>([]);
+  const [scripts, setScripts] = useState<string[]>([]);
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+
+  const [addOpen, setAddOpen] = useState(false);
+  const [droppedFiles, setDroppedFiles] = useState<File[]>([]);
+  const [globalDrag, setGlobalDrag] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [logsOpen, setLogsOpen] = useState(false);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastSeq = useRef(1);
+  const saveUiTimer = useRef<number | null>(null);
+  const chordRef = useRef<{ key: string; at: number } | null>(null);
+
+  const toast = useCallback((kind: ToastItem['kind'], message: string) => {
+    const id = toastSeq.current++;
+    setToasts((prev) => [...prev.slice(-4), { id, kind, message }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4200);
+  }, []);
+
+  const updatePrefs = useCallback((next: UiPreferences) => {
+    setPrefs(next);
+    applyUiPrefsToDom(next);
+    saveLocalUiPrefs(next);
+    if (saveUiTimer.current) window.clearTimeout(saveUiTimer.current);
+    saveUiTimer.current = window.setTimeout(() => {
+      api.saveUi(next).catch(() => {});
+    }, 350);
+  }, []);
+
+  const applyPreset = useCallback(
+    (presetId: string) => {
+      const p = THEME_PRESETS.find((t) => t.id === presetId);
+      if (!p) return;
+      updatePrefs({ ...prefs, preset: p.id, ...p.colors });
+      toast('info', `Switched theme to ${p.name}`);
+    },
+    [prefs, updatePrefs, toast],
+  );
+
+  const hydrate = useCallback(async () => {
+    try {
+      const aStat = await api.authStatus().catch(() => null);
+      if (aStat) {
+        setAuthStatus(aStat);
+        if (aStat.username_hint) setLoginUser(aStat.username_hint);
+        if (!aStat.password_login_enabled) setLoginMode('apikey');
+        if (aStat.require_auth && !aStat.authenticated) {
+          setAuthNeeded(true);
+          return;
+        }
+      }
+      const [info, th, q, hist, srv, cats, sc, lg, remoteUi] = await Promise.all([
+        api.systemInfo(),
+        api.systemTelemetry(),
+        api.getQueue(),
+        api.getHistory({ limit: 8 }),
+        api.getServers(),
+        api.getCategories(),
+        api.systemScripts(),
+        api.systemLogs(250),
+        api.getUi(),
+      ]);
+      setAuthNeeded(false);
+      setSysInfo(info);
+      setTelemetryHistory(th);
+      if (th.length > 0) setTelemetry(th[th.length - 1]);
+      setQueue(q.jobs);
+      setRecentHistory(hist.items);
+      setServers(srv.stats);
+      setCategories(cats);
+      setScripts(sc);
+      setLogs(lg);
+      if (remoteUi && Object.keys(remoteUi).length > 0) {
+        const merged = mergeUiPrefs(remoteUi);
+        setPrefs(merged);
+        applyUiPrefsToDom(merged);
+        saveLocalUiPrefs(merged);
+      }
+    } catch (e) {
+      if (e instanceof Error && e.message === 'UNAUTHORIZED') {
+        setAuthNeeded(true);
+      }
+    }
+  }, []);
+
+  const refreshMeta = useCallback(async () => {
+    try {
+      const [cats, sc, info] = await Promise.all([
+        api.getCategories(),
+        api.systemScripts(),
+        api.systemInfo(),
+      ]);
+      setCategories(cats);
+      setScripts(sc);
+      setSysInfo(info);
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
+  const refreshQueue = useCallback(async () => {
+    try {
+      const q = await api.getQueue();
+      setQueue(q.jobs);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    hydrate();
+  }, [hydrate]);
+
+  // Resilient WebSocket telemetry stream
+  useEffect(() => {
+    if (authNeeded) return;
+    let alive = true;
+    let retryMs = 800;
+    let ws: WebSocket | null = null;
+    let timer: number | null = null;
+
+    const connect = () => {
+      if (!alive) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const key = getStoredApiKey();
+      const qs = key ? `?apikey=${encodeURIComponent(key)}` : '';
+      ws = new WebSocket(`${proto}//${window.location.host}/api/v1/ws${qs}`);
+
+      ws.onopen = () => {
+        setWsConnected(true);
+        retryMs = 800;
+      };
+
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data) as { type: string; data: unknown };
+          switch (msg.type) {
+            case 'telemetry': {
+              const snap = msg.data as TelemetrySnapshot;
+              setTelemetry(snap);
+              setTelemetryHistory((prev) => [...prev.slice(-299), snap]);
+              break;
+            }
+            case 'queue_snapshot':
+              setQueue(msg.data as JobView[]);
+              break;
+            case 'job_updated': {
+              const job = msg.data as JobView;
+              setQueue((prev) => {
+                const idx = prev.findIndex((x) => x.id === job.id);
+                if (idx === -1) return [...prev, job];
+                const next = [...prev];
+                next[idx] = job;
+                return next;
+              });
+              break;
+            }
+            case 'job_removed': {
+              const { id } = msg.data as { id: string };
+              setQueue((prev) => prev.filter((x) => x.id !== id));
+              break;
+            }
+            case 'history_added': {
+              const rec = msg.data as HistoryRecord;
+              setRecentHistory((prev) => [rec, ...prev.filter((x) => x.id !== rec.id)].slice(0, 12));
+              setHistorySignal((n) => n + 1);
+              setPasswordPrompts((prev) => prev.filter((p) => p.job_id !== rec.id));
+              api.systemInfo().then(setSysInfo).catch(() => {});
+              if (
+                desktopNotifRef.current &&
+                'Notification' in window &&
+                Notification.permission === 'granted' &&
+                document.hidden
+              ) {
+                new Notification(
+                  rec.status === 'completed' ? 'Download Completed' : 'Download Failed',
+                  {
+                    body:
+                      rec.status === 'completed'
+                        ? `${rec.name} (${rec.category})`
+                        : `${rec.name}: ${rec.error_message || 'Failed'}`,
+                    icon: '/icon.svg',
+                  },
+                );
+              }
+              break;
+            }
+            case 'password_required': {
+              const item = msg.data as PasswordPromptItem;
+              setPasswordPrompts((prev) =>
+                prev.some((x) => x.job_id === item.job_id) ? prev : [...prev, item],
+              );
+              if (
+                desktopNotifRef.current &&
+                'Notification' in window &&
+                Notification.permission === 'granted'
+              ) {
+                new Notification('Archive Password Required', {
+                  body: `${item.job_name} (${item.format}) needs a password to extract.`,
+                  icon: '/icon.svg',
+                });
+              }
+              break;
+            }
+            case 'servers_updated':
+              setServers(msg.data as ServerRuntimeStats[]);
+              break;
+            case 'log': {
+              const entry = msg.data as LogEntry;
+              setLogs((prev) => [...prev.slice(-499), entry]);
+              break;
+            }
+            case 'config_updated':
+              refreshMeta();
+              break;
+          }
+        } catch {
+          // ignore malformed frame
+        }
+      };
+
+      ws.onclose = () => {
+        setWsConnected(false);
+        if (alive) {
+          timer = window.setTimeout(() => {
+            retryMs = Math.min(8000, Math.round(retryMs * 1.6));
+            connect();
+          }, retryMs);
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      alive = false;
+      if (timer) window.clearTimeout(timer);
+      ws?.close();
+    };
+  }, [authNeeded, refreshMeta]);
+
+  // Dynamic browser tab title with live throughput
+  useEffect(() => {
+    if (!prefs.showSpeedInTitle) {
+      document.title = 'VeloNZB';
+      return;
+    }
+    const spd = telemetry?.speed_bps ?? 0;
+    if (telemetry?.paused) {
+      document.title = 'Paused — VeloNZB';
+    } else if (spd > 0) {
+      document.title = `${formatSpeed(spd, prefs.speedUnit)} — VeloNZB`;
+    } else {
+      document.title = queue.length > 0 ? `(${queue.length}) VeloNZB` : 'VeloNZB';
+    }
+  }, [prefs.showSpeedInTitle, prefs.speedUnit, telemetry?.speed_bps, telemetry?.paused, queue.length]);
+
+  // Global keyboard shortcuts & Ctrl+K command palette
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+        return;
+      }
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      const k = e.key.toLowerCase();
+      if (chordRef.current && chordRef.current.key === 'g' && Date.now() - chordRef.current.at < 900) {
+        chordRef.current = null;
+        const map: Record<string, PageId> = {
+          d: 'dashboard',
+          q: 'queue',
+          h: 'history',
+          s: 'servers',
+          r: 'rules',
+          a: 'automation',
+          c: 'customize',
+          ',': 'settings',
+        };
+        if (map[k]) {
+          e.preventDefault();
+          setPage(map[k]);
+          return;
+        }
+      }
+
+      if (k === 'g') {
+        chordRef.current = { key: 'g', at: Date.now() };
+      } else if (k === 'a') {
+        e.preventDefault();
+        setAddOpen(true);
+      } else if (k === 'p') {
+        e.preventDefault();
+        if (telemetry?.paused) api.resumeAll();
+        else api.pauseAll();
+      } else if (k === 'l') {
+        e.preventDefault();
+        setLogsOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [telemetry?.paused]);
+
+  // Global drag-and-drop NZB files anywhere on viewport
+  useEffect(() => {
+    let depth = 0;
+    const onEnter = (e: DragEvent) => {
+      if (e.dataTransfer?.types?.includes('Files')) {
+        depth++;
+        setGlobalDrag(true);
+      }
+    };
+    const onLeave = () => {
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) setGlobalDrag(false);
+    };
+    const onOver = (e: DragEvent) => {
+      if (e.dataTransfer?.types?.includes('Files')) e.preventDefault();
+    };
+    const onDrop = (e: DragEvent) => {
+      depth = 0;
+      setGlobalDrag(false);
+      const files = Array.from(e.dataTransfer?.files || []).filter(
+        (f) => f.name.toLowerCase().endsWith('.nzb') || f.name.toLowerCase().endsWith('.nzb.gz'),
+      );
+      if (files.length > 0) {
+        e.preventDefault();
+        setDroppedFiles(files);
+        setAddOpen(true);
+      }
+    };
+    window.addEventListener('dragenter', onEnter);
+    window.addEventListener('dragleave', onLeave);
+    window.addEventListener('dragover', onOver);
+    window.addEventListener('drop', onDrop);
+    return () => {
+      window.removeEventListener('dragenter', onEnter);
+      window.removeEventListener('dragleave', onLeave);
+      window.removeEventListener('dragover', onOver);
+      window.removeEventListener('drop', onDrop);
+    };
+  }, []);
+
+  if (authNeeded) {
+    const hasPw = authStatus?.password_login_enabled ?? false;
+    const submitLogin = async (e: React.FormEvent) => {
+      e.preventDefault();
+      setLoginError('');
+      try {
+        if (hasPw && loginMode === 'password') {
+          await api.authLogin({ username: loginUser, password: loginPass });
+          setLoginPass('');
+        } else {
+          setStoredApiKey(authInput);
+          await api.authLogin({ api_key: authInput });
+        }
+        await hydrate();
+      } catch {
+        setLoginError('Invalid credentials. Check your username/password or API key.');
+      }
+    };
+    return (
+      <div className="min-h-screen flex items-center justify-center p-4">
+        <form onSubmit={submitLogin} className="velo-card w-full max-w-sm p-6 space-y-4 shadow-2xl">
+          <div className="flex items-center gap-2.5">
+            <img
+              src="/icon-192.png"
+              alt="VeloNZB"
+              className="h-10 w-10 rounded-xl shrink-0 shadow-lg ring-1 ring-white/15"
+            />
+            <div>
+              <h1 className="font-bold text-lg">Sign in to VeloNZB</h1>
+              <p className="text-xs" style={{ color: 'var(--velo-muted)' }}>
+                {hasPw ? 'Account password or API key' : 'Enter your API key from config.toml'}
+              </p>
+            </div>
+          </div>
+
+          {hasPw && (
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => setLoginMode('password')}
+                className={`velo-btn !py-1.5 !text-xs ${loginMode === 'password' ? 'velo-btn-primary' : ''}`}
+              >
+                Account
+              </button>
+              <button
+                type="button"
+                onClick={() => setLoginMode('apikey')}
+                className={`velo-btn !py-1.5 !text-xs ${loginMode === 'apikey' ? 'velo-btn-primary' : ''}`}
+              >
+                API Key
+              </button>
+            </div>
+          )}
+
+          {hasPw && loginMode === 'password' ? (
+            <div className="space-y-2.5">
+              <input
+                type="text"
+                required
+                autoComplete="username"
+                placeholder="Username"
+                className="velo-input w-full"
+                value={loginUser}
+                onChange={(e) => setLoginUser(e.target.value)}
+              />
+              <input
+                type="password"
+                required
+                autoComplete="current-password"
+                placeholder="Password"
+                className="velo-input w-full"
+                value={loginPass}
+                onChange={(e) => setLoginPass(e.target.value)}
+              />
+            </div>
+          ) : (
+            <input
+              type="password"
+              required
+              placeholder="API Key"
+              className="velo-input w-full font-mono"
+              value={authInput}
+              onChange={(e) => setAuthInput(e.target.value)}
+            />
+          )}
+
+          {loginError && <div className="text-xs text-rose-400">{loginError}</div>}
+
+          <button type="submit" className="velo-btn velo-btn-primary w-full">
+            Sign In
+          </button>
+        </form>
+      </div>
+    );
+  }
+
+  const paused = telemetry?.paused ?? sysInfo?.paused ?? false;
+  const speedBps = telemetry?.speed_bps ?? 0;
+  const isTopNav = prefs.sidebarStyle === 'top';
+  const isRail = prefs.sidebarStyle === 'rail';
+
+  const brand = (
+    <div className="flex items-center gap-2.5 px-1">
+      <img
+        src="/icon-192.png"
+        alt="VeloNZB"
+        className="h-8 w-8 rounded-lg shrink-0 shadow ring-1 ring-white/15"
+      />
+      {(!isRail || isTopNav) && (
+        <div className="leading-tight">
+          <div className="font-bold tracking-tight text-sm flex items-center gap-1.5">
+            VeloNZB
+            <span className="text-[10px] font-mono opacity-55">
+              v{sysInfo?.version || '0.1.0'}
+            </span>
+          </div>
+          <div className="text-[10px]" style={{ color: 'var(--velo-muted)' }}>
+            SIMD Usenet Engine
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <div className={`min-h-screen flex ${isTopNav ? 'flex-col' : 'flex-row'}`}>
+      {/* Sidebar navigation (expanded or compact icon rail) */}
+      {!isTopNav && (
+        <aside
+          className={`hidden md:flex flex-col border-r shrink-0 sticky top-0 h-screen transition-all ${
+            isRail ? 'w-16 items-center px-2 py-3' : 'w-56 px-3 py-4'
+          }`}
+          style={{ backgroundColor: 'var(--velo-surface)', borderColor: 'var(--velo-border)' }}
+        >
+          <div className="mb-5">{brand}</div>
+
+          <nav className="flex-1 space-y-1 w-full">
+            {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+              const active = page === id;
+              return (
+                <button
+                  key={id}
+                  onClick={() => setPage(id)}
+                  title={isRail ? label : undefined}
+                  className={`w-full flex items-center gap-2.5 rounded-lg text-sm font-medium transition-all cursor-pointer ${
+                    isRail ? 'justify-center p-2.5' : 'px-3 py-2'
+                  }`}
+                  style={{
+                    backgroundColor: active
+                      ? 'color-mix(in srgb, var(--velo-accent) 14%, transparent)'
+                      : 'transparent',
+                    color: active ? 'var(--velo-accent)' : 'var(--velo-muted)',
+                    border: active
+                      ? '1px solid color-mix(in srgb, var(--velo-accent) 30%, transparent)'
+                      : '1px solid transparent',
+                  }}
+                >
+                  <Icon className="h-4 w-4 shrink-0" />
+                  {!isRail && <span className="truncate">{label}</span>}
+                  {!isRail && id === 'queue' && queue.length > 0 && (
+                    <span
+                      className="ml-auto velo-badge !text-[10px] !py-0"
+                      style={{ backgroundColor: 'var(--velo-elevated)', color: 'var(--velo-accent)' }}
+                    >
+                      {queue.length}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          <div
+            className={`pt-3 border-t w-full space-y-2 ${isRail ? 'flex flex-col items-center' : ''}`}
+            style={{ borderColor: 'var(--velo-border)' }}
+          >
+            {!isRail && (
+              <div className="velo-elevated p-2.5 text-[11px] space-y-1">
+                <div className="flex items-center justify-between">
+                  <span style={{ color: 'var(--velo-muted)' }}>Stream</span>
+                  <span className="flex items-center gap-1 font-medium">
+                    {wsConnected ? (
+                      <>
+                        <Wifi className="h-3 w-3 text-emerald-400" />
+                        <span className="text-emerald-400">Live</span>
+                      </>
+                    ) : (
+                      <>
+                        <WifiOff className="h-3 w-3 text-amber-400 animate-pulse-soft" />
+                        <span className="text-amber-400">Reconnecting</span>
+                      </>
+                    )}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between tabular-nums">
+                  <span style={{ color: 'var(--velo-muted)' }}>Speed</span>
+                  <strong style={{ color: 'var(--velo-accent)' }}>
+                    {formatSpeed(speedBps, prefs.speedUnit)}
+                  </strong>
+                </div>
+              </div>
+            )}
+            <button
+              onClick={() => setLogsOpen((v) => !v)}
+              title="Live Console (L)"
+              className={`velo-btn !text-xs ${isRail ? '!p-2' : 'w-full'}`}
+            >
+              <Terminal className="h-3.5 w-3.5" />
+              {!isRail && 'Live Console'}
+            </button>
+          </div>
+        </aside>
+      )}
+
+      {/* Main Content Shell */}
+      <div className="flex-1 flex flex-col min-w-0">
+        <header
+          className="sticky top-0 z-30 border-b px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 backdrop-blur"
+          style={{
+            backgroundColor: 'color-mix(in srgb, var(--velo-surface) 90%, transparent)',
+            borderColor: 'var(--velo-border)',
+          }}
+        >
+          <div className="flex items-center gap-3">
+            <div className={isTopNav ? 'block' : 'md:hidden'}>{brand}</div>
+            {isTopNav && (
+              <nav className="hidden lg:flex items-center gap-1 ml-2">
+                {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+                  const active = page === id;
+                  return (
+                    <button
+                      key={id}
+                      onClick={() => setPage(id)}
+                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
+                      style={{
+                        backgroundColor: active ? 'var(--velo-elevated)' : 'transparent',
+                        color: active ? 'var(--velo-accent)' : 'var(--velo-muted)',
+                      }}
+                    >
+                      <Icon className="h-3.5 w-3.5" /> {label}
+                    </button>
+                  );
+                })}
+              </nav>
+            )}
+            <button
+              onClick={() => setPaletteOpen(true)}
+              className="velo-btn !py-1.5 !px-3 !text-xs hidden sm:inline-flex"
+              style={{ color: 'var(--velo-muted)' }}
+            >
+              <Command className="h-3.5 w-3.5" />
+              <span>Quick Actions...</span>
+              <kbd className="ml-2 font-mono text-[10px] opacity-60">Ctrl K</kbd>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <div
+              className="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs tabular-nums border"
+              style={{ backgroundColor: 'var(--velo-bg)', borderColor: 'var(--velo-border)' }}
+            >
+              <span
+                className="h-2 w-2 rounded-full"
+                style={{
+                  backgroundColor: paused ? '#f59e0b' : speedBps > 0 ? 'var(--velo-accent)' : '#10b981',
+                }}
+              />
+              <span className="font-semibold">
+                {paused ? 'Paused' : formatSpeed(speedBps, prefs.speedUnit)}
+              </span>
+              <span className="opacity-45">|</span>
+              <span style={{ color: 'var(--velo-muted)' }}>
+                {telemetry?.active_connections ?? 0}/{telemetry?.total_connections ?? 0} conn
+              </span>
+            </div>
+
+            <button
+              onClick={() => (paused ? api.resumeAll() : api.pauseAll())}
+              className="velo-btn !py-1.5 !px-2.5 !text-xs"
+              title="Toggle global pause (P)"
+            >
+              {paused ? (
+                <Play className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <Pause className="h-3.5 w-3.5 text-amber-400" />
+              )}
+              <span className="hidden sm:inline">{paused ? 'Resume' : 'Pause'}</span>
+            </button>
+
+            {isTopNav && (
+              <button
+                onClick={() => setLogsOpen((v) => !v)}
+                className="velo-btn !py-1.5 !px-2.5 !text-xs"
+                title="Live Console (L)"
+              >
+                <Terminal className="h-3.5 w-3.5" />
+              </button>
+            )}
+
+            <button
+              onClick={() => {
+                setDroppedFiles([]);
+                setAddOpen(true);
+              }}
+              className="velo-btn velo-btn-primary !py-1.5 !px-3 !text-xs"
+            >
+              <Plus className="h-3.5 w-3.5" /> Add NZB
+            </button>
+
+            {authStatus?.require_auth && authStatus.user && authStatus.method !== 'proxy_header' && (
+              <button
+                onClick={async () => {
+                  await api.authLogout().catch(() => {});
+                  setStoredApiKey('');
+                  setAuthInput('');
+                  setAuthNeeded(true);
+                }}
+                title={`Signed in as ${authStatus.user} — Sign out`}
+                className="velo-btn !py-1.5 !px-2 !text-xs"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+
+          {/* Mobile navigation strip */}
+          <nav className="flex md:hidden w-full overflow-x-auto gap-1 pt-1 pb-0.5">
+            {NAV_ITEMS.map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                onClick={() => setPage(id)}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs shrink-0"
+                style={{
+                  backgroundColor: page === id ? 'var(--velo-elevated)' : 'transparent',
+                  color: page === id ? 'var(--velo-accent)' : 'var(--velo-muted)',
+                }}
+              >
+                <Icon className="h-3.5 w-3.5" /> {label}
+              </button>
+            ))}
+          </nav>
+        </header>
+
+        <main
+          className="flex-1 p-4 md:p-6 max-w-[1600px] w-full mx-auto"
+          style={{ paddingBottom: logsOpen ? '42vh' : '2.5rem' }}
+        >
+          {page === 'dashboard' && (
+            <Dashboard
+              telemetry={telemetry}
+              telemetryHistory={telemetryHistory}
+              queue={queue}
+              recentHistory={recentHistory}
+              servers={servers}
+              sysInfo={sysInfo}
+              prefs={prefs}
+              onUpdatePrefs={updatePrefs}
+              onNavigate={setPage}
+              onOpenAdd={() => setAddOpen(true)}
+              onPauseJob={(id) => api.pauseJob(id).then(refreshQueue)}
+              onResumeJob={(id) => api.resumeJob(id).then(refreshQueue)}
+              onDeleteJob={(id) =>
+                api.deleteJob(id, true).then(() => {
+                  toast('info', 'Job removed');
+                  refreshQueue();
+                })
+              }
+              onRetryHistory={(id) =>
+                api
+                  .retryHistory(id)
+                  .then(() => {
+                    toast('success', 'Job re-queued');
+                    refreshQueue();
+                  })
+                  .catch((e) => toast('error', String(e)))
+              }
+            />
+          )}
+          {page === 'queue' && (
+            <Queue
+              queue={queue}
+              paused={paused}
+              postprocPaused={telemetry?.postproc_paused ?? false}
+              speedLimitKbps={telemetry?.speed_limit_kbps ?? 0}
+              categories={categories}
+              scripts={scripts}
+              speedUnit={prefs.speedUnit}
+              onOpenAdd={() => setAddOpen(true)}
+              onRefresh={refreshQueue}
+              onToast={toast}
+            />
+          )}
+          {page === 'history' && (
+            <History
+              categories={categories}
+              speedUnit={prefs.speedUnit}
+              refreshSignal={historySignal}
+              onToast={toast}
+            />
+          )}
+          {page === 'servers' && (
+            <Servers liveStats={servers} speedUnit={prefs.speedUnit} onToast={toast} />
+          )}
+          {page === 'rules' && (
+            <Rules categories={categories} scripts={scripts} onToast={toast} />
+          )}
+          {page === 'automation' && <Automation categories={categories} onToast={toast} />}
+          {page === 'customize' && (
+            <Customize prefs={prefs} onChange={updatePrefs} onToast={toast} />
+          )}
+          {page === 'settings' && <Settings onConfigSaved={refreshMeta} onToast={toast} />}
+        </main>
+      </div>
+
+      {/* Global Drag & Drop NZB overlay */}
+      {globalDrag && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center pointer-events-none"
+          style={{ backgroundColor: 'rgba(6, 12, 24, 0.82)', backdropFilter: 'blur(6px)' }}
+        >
+          <div
+            className="rounded-2xl border-2 border-dashed px-14 py-10 text-center space-y-2"
+            style={{ borderColor: 'var(--velo-accent)' }}
+          >
+            <FileUp className="h-12 w-12 mx-auto" style={{ color: 'var(--velo-accent)' }} />
+            <div className="text-xl font-bold">Drop NZB file(s) to queue</div>
+            <div className="text-xs" style={{ color: 'var(--velo-muted)' }}>
+              Supports .nzb and .nzb.gz
+            </div>
+          </div>
+        </div>
+      )}
+
+      <AddNzbModal
+        open={addOpen}
+        initialFiles={droppedFiles}
+        categories={categories}
+        scripts={scripts}
+        onClose={() => {
+          setAddOpen(false);
+          setDroppedFiles([]);
+        }}
+        onSuccess={(m) => {
+          toast('success', m);
+          refreshQueue();
+        }}
+        onError={(m) => toast('error', m)}
+      />
+
+      <CommandPalette
+        open={paletteOpen}
+        paused={paused}
+        onClose={() => setPaletteOpen(false)}
+        onNavigate={setPage}
+        onOpenAdd={() => setAddOpen(true)}
+        onTogglePause={() => (paused ? api.resumeAll() : api.pauseAll())}
+        onToggleLogs={() => setLogsOpen((v) => !v)}
+        onSetSpeed={(kbps) =>
+          api
+            .setSpeedLimit({ kbps })
+            .then(() =>
+              toast(
+                'info',
+                kbps === 0 ? 'Speed limit: Unlimited' : `Speed capped at ${kbps / 1024} MiB/s`,
+              ),
+            )
+        }
+        onApplyPreset={applyPreset}
+      />
+
+      <LogDrawer
+        open={logsOpen}
+        logs={logs}
+        onClose={() => setLogsOpen(false)}
+        onCopy={() => toast('info', 'Copied logs to clipboard')}
+      />
+
+      <PasswordPromptHost
+        items={passwordPrompts}
+        onDismiss={(id) => setPasswordPrompts((prev) => prev.filter((p) => p.job_id !== id))}
+        onSubmitted={(name) => {
+          toast('success', `Saved archive password for "${name}"`);
+          refreshQueue();
+        }}
+        onError={(m) => toast('error', m)}
+      />
+
+      <ToastHost
+        toasts={toasts}
+        onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
+      />
+    </div>
+  );
+};

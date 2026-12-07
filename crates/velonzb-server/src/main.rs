@@ -1,0 +1,612 @@
+mod api;
+mod auth_util;
+mod metrics;
+mod sab_api;
+mod static_ui;
+mod ws;
+
+use axum::extract::DefaultBodyLimit;
+use axum::routing::get;
+use axum::Router;
+use clap::Parser;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tower_http::compression::CompressionLayer;
+use tower_http::cors::{Any, CorsLayer};
+use tower_http::trace::TraceLayer;
+use tracing_subscriber::{fmt, EnvFilter};
+use velonzb_core::config::AppConfig;
+use velonzb_core::yenc;
+use velonzb_engine::DownloadManager;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "velonzb",
+    version,
+    about = "VeloNZB — High-performance SIMD Usenet NZB downloader with drop-in SABnzbd API"
+)]
+struct Cli {
+    /// Path to TOML configuration file
+    #[arg(short, long, env = "VELONZB_CONFIG", default_value = "data/config.toml")]
+    config: PathBuf,
+
+    /// Override HTTP bind host
+    #[arg(long, env = "VELONZB_HOST")]
+    host: Option<String>,
+
+    /// Override HTTP bind port
+    #[arg(short, long, env = "VELONZB_PORT")]
+    port: Option<u16>,
+
+    /// Override data directory (stores SQLite DB & backups)
+    #[arg(long, env = "VELONZB_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+
+    /// Override log level filter (e.g. info, debug, velonzb=debug)
+    #[arg(long, env = "VELONZB_LOG", default_value = "info")]
+    log_level: String,
+
+    /// Emit JSON-formatted structured logs (great for Docker/Loki)
+    #[arg(long, env = "VELONZB_LOG_JSON")]
+    log_json: bool,
+
+    /// Generate a fresh config file at --config and exit
+    #[arg(long)]
+    generate_config: bool,
+
+    /// Run built-in SIMD vs scalar yEnc decoding benchmark (size in MiB) and exit
+    #[arg(long, value_name = "MB")]
+    benchmark_yenc: Option<usize>,
+
+    /// Migrate servers, categories, and tuning from an existing sabnzbd.ini into --config and exit
+    #[arg(long, value_name = "PATH")]
+    import_sabnzbd_ini: Option<PathBuf>,
+
+    /// When used with --import-sabnzbd-ini, also import SABnzbd api_key & nzb_key (zero *arr reconfiguration)
+    #[arg(long)]
+    import_api_keys: bool,
+
+    /// When used with --import-sabnzbd-ini, also import directory paths
+    #[arg(long)]
+    import_paths: bool,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let cli = Cli::parse();
+
+    if let Some(mb) = cli.benchmark_yenc {
+        let simd = yenc::run_benchmark(mb, true);
+        let scalar = yenc::run_benchmark(mb, false);
+        let ratio = if scalar.throughput_mb_s > 0.0 {
+            simd.throughput_mb_s / scalar.throughput_mb_s
+        } else {
+            1.0
+        };
+        println!("VeloNZB yEnc Decode + Hardware CRC32 Benchmark ({mb} MiB payload)");
+        println!(
+            "  SIMD   [{}]: {:8.1} MB/s ({:.2} ms, crc_ok={})",
+            simd.backend, simd.throughput_mb_s, simd.duration_ms, simd.crc_verified
+        );
+        println!(
+            "  Scalar [{}]: {:8.1} MB/s ({:.2} ms, crc_ok={})",
+            scalar.backend, scalar.throughput_mb_s, scalar.duration_ms, scalar.crc_verified
+        );
+        println!("  Speedup: {:.2}x", ratio);
+        return Ok(());
+    }
+
+    let filter = EnvFilter::try_new(&cli.log_level).unwrap_or_else(|_| EnvFilter::new("info"));
+    if cli.log_json {
+        fmt().with_env_filter(filter).json().init();
+    } else {
+        fmt().with_env_filter(filter).with_target(false).init();
+    }
+
+    let mut cfg = AppConfig::load_or_create(&cli.config)?;
+    if let Some(ref ini_path) = cli.import_sabnzbd_ini {
+        let raw = std::fs::read_to_string(ini_path)?;
+        let opts = velonzb_core::sab_import::SabImportOptions {
+            import_api_keys: cli.import_api_keys,
+            import_paths: cli.import_paths,
+            ..Default::default()
+        };
+        let rep = velonzb_core::sab_import::import_sabnzbd_ini(&raw, &mut cfg, &opts);
+        cfg.save(&cli.config)?;
+        println!(
+            "Imported {} into {}:",
+            ini_path.display(),
+            cli.config.display()
+        );
+        println!("  Servers imported:    {}", rep.servers_imported);
+        println!("  Categories imported: {}", rep.categories_imported);
+        println!("  API keys imported:   {}", rep.api_keys_imported);
+        println!("  Paths imported:      {}", rep.paths_imported);
+        for note in rep.notes {
+            println!("  Note: {note}");
+        }
+        return Ok(());
+    }
+    if cli.generate_config {
+        cfg.save(&cli.config)?;
+        println!("Generated configuration at {}", cli.config.display());
+        println!("  API key: {}", cfg.http.api_key);
+        println!("  NZB key: {}", cfg.http.nzb_key);
+        return Ok(());
+    }
+
+    if let Some(host) = cli.host {
+        cfg.http.host = host;
+    }
+    if let Some(port) = cli.port {
+        cfg.http.port = port;
+    }
+    if let Some(data_dir) = cli.data_dir {
+        cfg.paths.data_dir = data_dir;
+    }
+
+    let bind_addr: SocketAddr = format!("{}:{}", cfg.http.host, cfg.http.port).parse()?;
+    let api_key_preview = if cfg.http.api_key.is_ascii() && cfg.http.api_key.len() >= 12 {
+        format!(
+            "{}...{}",
+            &cfg.http.api_key[..4],
+            &cfg.http.api_key[cfg.http.api_key.len() - 4..]
+        )
+    } else {
+        "****".to_string()
+    };
+    let base_path = cfg
+        .http
+        .base_path
+        .trim_end_matches('/')
+        .to_string();
+
+    let mgr = DownloadManager::new(cli.config.clone(), cfg)?;
+    mgr.start();
+
+    let app = build_app(Arc::clone(&mgr), &base_path);
+
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        addr = %bind_addr,
+        config = %cli.config.display(),
+        sab_api = %format!("http://{bind_addr}{base_path}/api"),
+        api_key = %api_key_preview,
+        yenc_simd = %yenc::active_backend_name(mgr.config_snapshot().engine.simd_yenc),
+        "VeloNZB server listening"
+    );
+
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    mgr.shutdown().await;
+    Ok(())
+}
+
+pub fn build_app(mgr: Arc<DownloadManager>, base_path: &str) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    let inner = Router::new()
+        .route("/health", get(api::health_check))
+        // Prometheus metrics exposition
+        .route("/metrics", get(metrics::prometheus_metrics))
+        // Drop-in SABnzbd API endpoints (Sonarr, Radarr, Lidarr, Readarr, Prowlarr)
+        .route("/api", get(sab_api::sab_get).post(sab_api::sab_post))
+        .route(
+            "/sabnzbd/api",
+            get(sab_api::sab_get).post(sab_api::sab_post),
+        )
+        // WebSocket live telemetry & queue stream
+        .route("/api/v1/ws", get(ws::ws_handler))
+        // Modern VeloNZB REST API (public auth routes merged alongside guarded API routes)
+        .nest(
+            "/api/v1",
+            api::build_public_auth_router().merge(api::build_api_router(Arc::clone(&mgr))),
+        )
+        // Embedded React SPA
+        .fallback(static_ui::serve_static_ui)
+        .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
+        .layer(CompressionLayer::new())
+        .layer(TraceLayer::new_for_http())
+        .layer(cors)
+        .with_state(mgr);
+
+    if !base_path.is_empty() && base_path.starts_with('/') {
+        Router::new().nest(base_path, inner)
+    } else {
+        inner
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut sig) = signal(SignalKind::terminate()) {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    tracing::info!("Shutdown signal received, flushing article cache and database...");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    async fn read_json(resp: axum::response::Response) -> Value {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn sabnzbd_drop_in_and_rest_api_compat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        let mut cfg = AppConfig::default();
+        cfg.http.api_key = "secretapikey123".into();
+        cfg.http.nzb_key = "nzbonlykey456".into();
+        cfg.paths.data_dir = tmp.path().join("data");
+        cfg.paths.incomplete_dir = tmp.path().join("inc");
+        cfg.paths.complete_dir = tmp.path().join("cmp");
+        cfg.paths.nzb_backup_dir = tmp.path().join("bak");
+        cfg.paths.scripts_dir = tmp.path().join("scripts");
+        cfg.paths.watched_dir = tmp.path().join("watch");
+        cfg.save(&cfg_path).unwrap();
+
+        let mgr = DownloadManager::new(cfg_path, cfg).unwrap();
+        let app = build_app(Arc::clone(&mgr), "");
+
+        // 1. Health check
+        let r = app
+            .clone()
+            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(read_json(r).await["status"], "ok");
+
+        // 2. SABnzbd version (unauthenticated)
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api?mode=version&output=json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_json(r).await["version"], "4.4.1");
+
+        // 3. SABnzbd rejects wrong API key
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api?mode=queue&apikey=wrong")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_json(r).await["status"], false);
+
+        // 4. SABnzbd get_config shape (used by Sonarr / Radarr)
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sabnzbd/api?mode=get_config&apikey=secretapikey123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = read_json(r).await;
+        assert!(body["config"]["misc"]["complete_dir"].is_string());
+        assert!(body["config"]["categories"].as_array().unwrap().len() >= 2);
+
+        // 5. SABnzbd addfile multipart using NZB-only key
+        let boundary = "----veloboundary";
+        let nzb = r#"<?xml version="1.0"?><nzb><file poster="p" date="1760000000" subject='"a.bin" yEnc (1/1)'><groups><group>alt.test</group></groups><segments><segment bytes="1024" number="1">x1@test</segment></segments></file></nzb>"#;
+        let mp_body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"nzbfile\"; filename=\"sample.nzb\"\r\nContent-Type: application/x-nzb\r\n\r\n{nzb}\r\n--{boundary}--\r\n"
+        );
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api?mode=addfile&cat=tv&apikey=nzbonlykey456")
+                    .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                    .body(Body::from(mp_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let add_res = read_json(r).await;
+        assert_eq!(add_res["status"], true);
+        let nzo_id = add_res["nzo_ids"][0].as_str().unwrap().to_string();
+        assert!(nzo_id.starts_with("SABnzbd_nzo_"));
+
+        // 6. Verify item appears in queue, pause it, then delete it
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api?mode=queue&apikey=secretapikey123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let q = read_json(r).await;
+        assert_eq!(q["queue"]["noofslots_total"], 1);
+        assert_eq!(q["queue"]["slots"][0]["cat"], "tv");
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api?mode=queue&name=pause&value={nzo_id}&apikey=secretapikey123"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_json(r).await["status"], true);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api?mode=queue&name=delete&value={nzo_id}&del_files=1&apikey=secretapikey123"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_json(r).await["status"], true);
+
+        // 7. POST application/x-www-form-urlencoded + timed pause + qstatus + JSONP + server_stats
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(
+                        "mode=config&name=set_pause&value=15&apikey=secretapikey123",
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_json(r).await["status"], true);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api?mode=qstatus&apikey=secretapikey123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let qs = read_json(r).await;
+        assert_eq!(qs["paused"], true);
+        assert_ne!(qs["pause_int"], "0");
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api?mode=set_config&section=categories&keyword=radarr&dir=movies/4k&apikey=secretapikey123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_json(r).await["status"], true);
+        assert!(mgr.config_snapshot().find_category("radarr").is_some());
+
+        // 8. REST API sabnzbd.ini 1-click migration endpoint
+        let ini_payload = serde_json::json!({
+            "ini": "[servers]\n[[eu]]\nhost = news.eu.example\nport = 563\nconnections = 20\nssl = 1\n",
+            "options": { "import_servers": true, "import_categories": false }
+        });
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/config/import-sabnzbd")
+                    .header("content-type", "application/json")
+                    .body(Body::from(ini_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let imp = read_json(r).await;
+        assert_eq!(imp["report"]["servers_imported"], 1);
+
+        // 9. Prometheus /metrics endpoint
+        let r = app
+            .clone()
+            .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let metrics_txt = String::from_utf8(
+            r.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        )
+        .unwrap();
+        assert!(metrics_txt.contains("velonzb_speed_bytes_per_second"));
+        assert!(metrics_txt.contains("velonzb_server_health_score"));
+
+        // 10. Server analytics & Sorter preview & NZB Inspector
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/servers/analytics?days=7")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(read_json(r).await["dates"].as_array().unwrap().len(), 7);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sorters/preview")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "release_name": "Arrival.2016.2160p.BluRay.HDR10",
+                            "category": "movies",
+                            "ext": "mkv",
+                            "sorter": {
+                                "name": "Movies",
+                                "kind": "movie",
+                                "enabled": true,
+                                "template": "{title} ({year})/{title} ({year}) [{quality}].{ext}"
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            read_json(r).await["rendered_relative_path"],
+            "Arrival (2016)/Arrival (2016) [2160p BluRay HDR10].mkv"
+        );
+
+        let mp_inspect = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"inspect.nzb\"\r\nContent-Type: application/x-nzb\r\n\r\n{nzb}\r\n--{boundary}--\r\n"
+        );
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/queue/inspect")
+                    .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                    .body(Body::from(mp_inspect))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(read_json(r).await["items"][0]["total_segments"], 1);
+
+        // 11. PBKDF2 password login cookie + reverse-proxy auth
+        let _ = mgr.update_config(|c| {
+            c.http.require_auth_for_ui = true;
+            c.http.auth_username = "cam".into();
+            c.http.auth_password_hash = velonzb_core::auth::hash_password("hunter2pass");
+            c.http.session_secret = velonzb_core::auth::generate_session_secret();
+            c.http.trusted_proxy_header = "Remote-User".into();
+            c.http.trusted_proxy_users = vec!["proxyadmin".into()];
+            Ok(())
+        });
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/system/info")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+        // Login with username/password -> receive HttpOnly session cookie
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"username":"cam","password":"hunter2pass"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let set_cookie = r
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/system/info")
+                    .header("cookie", set_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        // Trusted reverse-proxy header
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/system/info")
+                    .header("Remote-User", "proxyadmin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+}

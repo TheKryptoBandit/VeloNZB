@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="46%" r="60%">
+      <stop offset="0%" stop-color="#0f1b33"/>
+      <stop offset="100%" stop-color="#060912"/>
+    </radialGradient>
+    <linearGradient id="grad" x1="12%" y1="18%" x2="88%" y2="85%">
+      <stop offset="0%" stop-color="#22f0ff"/>
+      <stop offset="50%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#7c6cff"/>
+    </linearGradient>
+    <linearGradient id="bolt" x1="30%" y1="15%" x2="70%" y2="88%">
+      <stop offset="0%" stop-color="#a5f3fc"/>
+      <stop offset="45%" stop-color="#22f0ff"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <!-- Outer left chevron stroke -->
+  <polygon points="82,130 124,130 232,318 225,360" fill="url(#grad)" stroke="#cffafe" stroke-width="5" stroke-linejoin="miter"/>
+  <!-- Inner left parallel data stripe -->
+  <polygon points="142,130 182,130 226,204 206,240" fill="url(#grad)" stroke="#cffafe" stroke-width="5" stroke-linejoin="miter"/>
+  <!-- Outer right chevron stroke -->
+  <polygon points="430,130 388,130 236,382 256,416" fill="url(#grad)" stroke="#bae6fd" stroke-width="5" stroke-linejoin="miter"/>
+  <!-- Inner right parallel data stripe -->
+  <polygon points="370,130 330,130 288,210 318,210" fill="url(#grad)" stroke="#bae6fd" stroke-width="5" stroke-linejoin="miter"/>
+  <!-- Central velocity bolt -->
+  <polygon points="274,130 302,130 264,228 308,228 242,340 254,258 214,258" fill="url(#bolt)" stroke="#ecfeff" stroke-width="5" stroke-linejoin="miter"/>
+</svg>

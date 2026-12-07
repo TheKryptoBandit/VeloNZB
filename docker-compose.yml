@@ -1,0 +1,34 @@
+services:
+  velonzb:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: velonzb:latest
+    container_name: velonzb
+    restart: unless-stopped
+    ports:
+      # Override with VELONZB_HOST_PORT=8080 if port 8080 is free on the host
+      - "${VELONZB_HOST_PORT:-8085}:8080"
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=UTC
+      - VELONZB_LOG=info
+      # Set true for JSON logs (Loki / Vector / Grafana)
+      - VELONZB_LOG_JSON=false
+    volumes:
+      - ./docker-data/config:/config
+      # Put /incomplete on a fast NVMe/SSD volume for best Direct-Unpack & PAR2 speed
+      - ./docker-data/incomplete:/incomplete
+      - ./docker-data/downloads:/downloads
+      - ./docker-data/watched:/watched
+    # Give VeloNZB generous memory if you bump engine.article_cache_mb (default 256 MiB)
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

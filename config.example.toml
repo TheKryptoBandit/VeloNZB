@@ -1,0 +1,155 @@
+# VeloNZB Configuration Example
+# Copy to config.toml or run `velonzb --generate-config`
+
+[http]
+host = "0.0.0.0"
+port = 8080
+base_path = ""
+# Auto-generated securely on first boot if omitted or empty
+api_key = ""
+nzb_key = ""
+require_auth_for_ui = false
+# Optional Web UI account (PBKDF2-HMAC-SHA256 hash; configure via Settings -> API & *arr Apps)
+auth_username = "admin"
+auth_password_hash = ""
+# Auto-generated 32-byte HMAC session signing secret on first boot if omitted
+session_secret = ""
+session_ttl_hours = 168
+# Optional trusted reverse-proxy SSO header (e.g. "Remote-User" or "X-Auth-Request-User")
+# Only enable when VeloNZB is strictly isolated behind your authenticating proxy!
+trusted_proxy_header = ""
+trusted_proxy_users = []
+# Built-in Prometheus text exposition at GET /metrics
+metrics_enabled = true
+metrics_require_auth = false
+cors_origins = ["*"]
+
+[paths]
+data_dir = "/config"
+incomplete_dir = "/incomplete"
+complete_dir = "/downloads"
+nzb_backup_dir = "/config/nzb-backup"
+scripts_dir = "/config/scripts"
+watched_dir = "/watched"
+
+[engine]
+# 0 = unlimited
+max_speed_kbps = 0
+speed_limit_percent = 100
+# In-memory article write-coalescing cache (reduces disk fragmentation & IOPS)
+article_cache_mb = 256
+disk_write_threads = 4
+preallocate_files = true
+# Enable AVX2/SSE2/NEON SIMD yEnc decoding
+simd_yenc = true
+# Number of pipelined NNTP BODY commands per TCP connection (1-16)
+default_pipeline_depth = 4
+# Automatically drop a server to 1x sequential BODY if it rejects pipelined batches
+auto_pipeline_fallback = true
+# Spill spare sockets into the next queued job during tail-latency drain
+fill_idle_connections = true
+# Optional pre-download NNTP STAT sampling to abort dead releases before fetching
+check_before_download = false
+check_sample_segments = 12
+# Defer downloading PAR2 recovery blocks unless verification detects missing/corrupt slices
+smart_par2_hold = true
+# Verify .sfv CRC32 checksums in parallel when present
+sfv_verify = true
+# Extract completed archive sets while remaining files continue downloading
+direct_unpack = true
+# Launch `unrar -vp` right when volume 1 completes, waiting interactively per volume
+streaming_direct_unpack = true
+direct_unpack_threads = 2
+postproc_threads = 2
+# Maximum depth for recursive nested archive extraction (e.g. RAR inside RAR)
+recursive_unpack_max_depth = 4
+# Concatenate generic HJSplit .001/.002/.003 binary split files
+join_split_files = true
+# Unwrap redundant single nested release subfolder (preserves BDMV/VIDEO_TS/Subs)
+flatten_single_subdir = true
+# Abort immediately if volume 1 header is encrypted and no password is available
+fail_on_encrypted_no_password = false
+max_retries_per_segment = 3
+# Abort download early if missing bytes exceed available PAR2 recovery + margin
+abort_on_unrepairable = true
+deobfuscate_filenames = true
+remove_sample_files = true
+sample_max_mb = 150
+pause_on_low_disk_mb = 2048
+# smart_score | strict_priority | round_robin
+routing_strategy = "smart_score"
+history_retention_days = 90
+duplicate_detection = true
+cleanup_extensions = [".par2", ".sfv", ".srr", ".srs", ".nzb"]
+unwanted_extensions = ["exe", "bat", "cmd", "scr", "vbs"]
+# ignore | delete_files | pause | fail
+unwanted_extension_action = "ignore"
+global_passwords = []
+# Optional Linux octal chmod applied to completed files/dirs (e.g. "0664" / "0775")
+# posix_file_mode = "0664"
+# posix_dir_mode = "0775"
+
+[tools]
+# Leave commented for automatic PATH lookup (bundled in Docker image)
+# par2_path = "/usr/bin/par2"
+# unrar_path = "/usr/bin/unrar"
+# sevenzip_path = "/usr/bin/7z"
+par2_memory_limit_mb = 1024
+par2_threads = 0
+par2_extra_args = []
+
+[[categories]]
+name = "default"
+dir = ""
+priority = 0
+pp_option = 3
+order = 0
+
+[[categories]]
+name = "tv"
+dir = "tv"
+priority = 0
+pp_option = 3
+direct_unpack = true
+order = 1
+
+[[categories]]
+name = "movies"
+dir = "movies"
+priority = 0
+pp_option = 3
+direct_unpack = true
+order = 2
+
+[[categories]]
+name = "music"
+dir = "music"
+priority = 0
+pp_option = 3
+order = 3
+
+[[categories]]
+name = "software"
+dir = "software"
+priority = -1
+pp_option = 3
+order = 4
+
+# Example primary Usenet server
+# [[servers]]
+# id = "primary-1"
+# name = "Primary Newsserver"
+# host = "news.example.com"
+# port = 563
+# username = "user"
+# password = "secret"
+# tls = true
+# verify_tls = true
+# connections = 30
+# priority = 0
+# backup = false
+# retention_days = 4500
+# pipeline_depth = 6
+# timeout_secs = 30
+# enabled = true
+# quota_gb_monthly = 0

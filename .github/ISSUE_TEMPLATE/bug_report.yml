@@ -1,0 +1,49 @@
+name: Bug Report
+description: Report a download, extraction, API compatibility, or Web UI issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the problem and what you expected instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: VeloNZB version / image digest
+      placeholder: "v0.1.0 / sha256:..."
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment method
+      options:
+        - Docker (Linux amd64)
+        - Docker (Linux arm64)
+        - Docker Desktop (Windows / WSL2)
+        - Docker Desktop (macOS)
+        - Native binary (Linux / Windows / macOS)
+    validations:
+      required: true
+  - type: input
+    id: integrations
+    attributes:
+      label: Affected integrations (optional)
+      placeholder: "e.g., Sonarr v4, Radarr v5, Cleanuparr, Prowlarr"
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs / metrics (redact API keys & passwords!)
+      description: Output from `docker logs velonzb --tail 100` (with `VELONZB_LOG=velonzb=debug` if helpful). Never paste raw API keys, session secrets, or Usenet credentials.
+      render: text

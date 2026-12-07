@@ -1,0 +1,177 @@
+@import "tailwindcss";
+
+:root {
+  --velo-accent: #22d3ee;
+  --velo-accent-2: #818cf8;
+  --velo-bg: #090d16;
+  --velo-surface: #111827;
+  --velo-elevated: #182235;
+  --velo-text: #f1f5f9;
+  --velo-muted: #94a3b8;
+  --velo-border: #1e293b;
+  --velo-radius: 12px;
+  --velo-font: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --velo-pad: 1rem;
+  --velo-row-py: 0.7rem;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background-color: var(--velo-bg);
+  color: var(--velo-text);
+  font-family: var(--velo-font);
+  -webkit-font-smoothing: antialiased;
+}
+
+.velo-card {
+  background-color: var(--velo-surface);
+  border: 1px solid var(--velo-border);
+  border-radius: var(--velo-radius);
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.velo-card-hover:hover {
+  border-color: color-mix(in srgb, var(--velo-accent) 45%, var(--velo-border));
+}
+
+.velo-elevated {
+  background-color: var(--velo-elevated);
+  border: 1px solid var(--velo-border);
+  border-radius: calc(var(--velo-radius) * 0.75);
+}
+
+.velo-input {
+  background-color: var(--velo-bg);
+  border: 1px solid var(--velo-border);
+  color: var(--velo-text);
+  border-radius: calc(var(--velo-radius) * 0.65);
+  padding: 0.48rem 0.72rem;
+  font-size: 0.875rem;
+  outline: none;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.velo-input:focus {
+  border-color: var(--velo-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--velo-accent) 22%, transparent);
+}
+
+.velo-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  font-size: 0.84rem;
+  font-weight: 500;
+  padding: 0.46rem 0.85rem;
+  border-radius: calc(var(--velo-radius) * 0.65);
+  border: 1px solid var(--velo-border);
+  background-color: var(--velo-elevated);
+  color: var(--velo-text);
+  cursor: pointer;
+  transition: all 140ms ease;
+  user-select: none;
+}
+
+.velo-btn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--velo-accent) 55%, var(--velo-border));
+  filter: brightness(1.08);
+}
+
+.velo-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.velo-btn-primary {
+  background: linear-gradient(135deg, var(--velo-accent), var(--velo-accent-2));
+  color: #041018;
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.velo-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+  box-shadow: 0 4px 18px color-mix(in srgb, var(--velo-accent) 30%, transparent);
+}
+
+.velo-btn-danger {
+  background-color: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.35);
+  color: #f87171;
+}
+
+.velo-btn-danger:hover:not(:disabled) {
+  background-color: rgba(239, 68, 68, 0.24);
+  border-color: rgba(239, 68, 68, 0.6);
+}
+
+.velo-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 0.14rem 0.5rem;
+  border-radius: 9999px;
+  letter-spacing: 0.01em;
+}
+
+.velo-accent-glow {
+  box-shadow: 0 0 28px -8px color-mix(in srgb, var(--velo-accent) 45%, transparent);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom sleek scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--velo-muted) 30%, transparent);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--velo-accent) 55%, transparent);
+}
+
+/* Density adjustments */
+[data-density="compact"] {
+  --velo-pad: 0.68rem;
+  --velo-row-py: 0.38rem;
+}
+
+[data-density="comfortable"] {
+  --velo-pad: 1rem;
+  --velo-row-py: 0.68rem;
+}
+
+[data-density="spacious"] {
+  --velo-pad: 1.35rem;
+  --velo-row-py: 0.98rem;
+}
+
+@keyframes pulse-soft {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+
+.animate-pulse-soft {
+  animation: pulse-soft 2s ease-in-out infinite;
+}
