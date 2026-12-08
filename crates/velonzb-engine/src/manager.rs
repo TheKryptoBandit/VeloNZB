@@ -2959,6 +2959,33 @@ impl DownloadManager {
                     }
                 }
             }
+            // SFV-based CRC32 deobfuscation (handles PAR2-less `-xpost` releases carrying an extensionless `.sfv`)
+            if cfg.engine.deobfuscate_filenames {
+                let dir_sfv = inc_dir.clone();
+                if let Ok(sfv_renames) =
+                    tokio::task::spawn_blocking(move || sfv::deobfuscate_from_sfv(&dir_sfv)).await
+                {
+                    if !sfv_renames.is_empty() {
+                        self.telemetry.push_log(
+                            "INFO",
+                            "sfv",
+                            format!(
+                                "'{}': deobfuscated {} file(s) via SFV CRC32",
+                                job_snap.name,
+                                sfv_renames.len()
+                            ),
+                        );
+                        for (old, new) in sfv_renames {
+                            self.push_stage_log(
+                                rt,
+                                "deobfuscate",
+                                format!("SFV CRC32 {old} -> {new}"),
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
             // Parallel SFV hardware CRC32 verification (for releases shipping .sfv alongside or without .par2)
             if cfg.engine.sfv_verify {
                 let dir_sfv = inc_dir.clone();
@@ -3026,7 +3053,7 @@ impl DownloadManager {
                 let d = inc_dir.clone();
                 let jname = job_snap.name.clone();
                 if let Ok(revealed) = tokio::task::spawn_blocking(move || {
-                    postproc::reveal_obfuscated_archives_and_media(&d, &jname)
+                    postproc::reveal_obfuscated_archives_and_media(&d, &jname, false)
                 })
                 .await
                 {
@@ -3207,7 +3234,9 @@ impl DownloadManager {
         }
         if cfg.engine.deobfuscate_filenames {
             // Re-run magic-byte sniffing in case an archive extracted an extensionless media file
-            for (old, new) in postproc::reveal_obfuscated_archives_and_media(&inc_dir, &job_snap.name) {
+            for (old, new) in
+                postproc::reveal_obfuscated_archives_and_media(&inc_dir, &job_snap.name, true)
+            {
                 self.push_stage_log(
                     rt,
                     "deobfuscate",

@@ -192,7 +192,7 @@ npm ci
 npm run build
 cd ..
 
-# 2. Run the full workspace test suite (36 unit + integration + E2E tests)
+# 2. Run the full workspace test suite (37 unit + integration + E2E tests)
 cargo test --workspace
 
 # 3. Run VeloNZB locally

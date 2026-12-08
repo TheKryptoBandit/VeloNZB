@@ -536,9 +536,15 @@ fn sniff_file_magic(path: &Path) -> Option<SniffedFormat> {
 }
 
 /// Magic-byte fallback for PAR2-less obfuscated/extensionless `-xpost` files (`1_14`, `file_0001.bin`, etc.).
-/// Restores extensions for single RAR/7z/ZIP archives, orders multi-volume RAR5 sets using embedded
-/// header volume numbers, and adds extensions to extensionless standalone media files.
-pub fn reveal_obfuscated_archives_and_media(dir: &Path, job_name: &str) -> Vec<(String, String)> {
+/// Restores extensions for single RAR/7z/ZIP archives and orders multi-volume RAR5 sets using embedded
+/// header volume numbers. When `rename_media` is `true`, adds extensions to standalone extensionless
+/// media files ONLY if no unextracted archive files exist and no larger video already exists (so a
+/// 40 MiB extensionless sample `.mkv` is never mistaken for the main episode!).
+pub fn reveal_obfuscated_archives_and_media(
+    dir: &Path,
+    job_name: &str,
+    rename_media: bool,
+) -> Vec<(String, String)> {
     let mut renames = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return renames;
@@ -644,24 +650,45 @@ pub fn reveal_obfuscated_archives_and_media(dir: &Path, job_name: &str) -> Vec<(
         }
     }
 
-    // Rename extensionless media files (largest gets `<job_name>.<ext>` when safe)
-    media_files.sort_by(|a, b| b.0.cmp(&a.0));
-    for (idx, (_, p, ext)) in media_files.into_iter().enumerate() {
-        let old = p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_string();
-        if idx == 0 && safe_base != "release" {
-            let target_name = format!("{safe_base}.{ext}");
-            let target = dir.join(&target_name);
-            if !target.exists() && std::fs::rename(&p, &target).is_ok() {
-                renames.push((old, target_name));
-                continue;
+    // Only rename standalone extensionless media files when explicitly requested (post-extraction)
+    // AND when no larger unextracted archive volumes or existing video files are present.
+    if rename_media && !media_files.is_empty() {
+        let has_remaining_archives = !rar_files.is_empty()
+            || !sz_files.is_empty()
+            || !zip_files.is_empty()
+            || !find_archive_entrypoints_recursive(dir, false).is_empty();
+        let mut existing_media: Vec<(u64, PathBuf)> = Vec::new();
+        collect_files_by_ext(
+            dir,
+            &["mkv", "mp4", "avi", "m4v", "ts", "m2ts", "mov", "wmv", "webm"],
+            &mut existing_media,
+        );
+        let max_existing_media = existing_media.iter().map(|(sz, _)| *sz).max().unwrap_or(0);
+
+        if !has_remaining_archives {
+            media_files.sort_by(|a, b| b.0.cmp(&a.0));
+            for (idx, (sz, p, ext)) in media_files.into_iter().enumerate() {
+                // Skip tiny extensionless sample `.mkv` when a much larger main video already extracted
+                if max_existing_media > 0 && sz.saturating_mul(4) < max_existing_media {
+                    continue;
+                }
+                let old = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                if idx == 0 && max_existing_media == 0 && safe_base != "release" {
+                    let target_name = format!("{safe_base}.{ext}");
+                    let target = dir.join(&target_name);
+                    if !target.exists() && std::fs::rename(&p, &target).is_ok() {
+                        renames.push((old, target_name));
+                        continue;
+                    }
+                }
+                if let Some(pair) = rename_with_unique_ext(dir, &p, ext) {
+                    renames.push(pair);
+                }
             }
-        }
-        if let Some(pair) = rename_with_unique_ext(dir, &p, ext) {
-            renames.push(pair);
         }
     }
 
@@ -756,12 +783,15 @@ pub fn validate_postproc_output(
     }
 
     let mut has_content = false;
+    let mut content_bytes = 0u64;
+    let mut archive_bytes = 0u64;
     let mut unextracted_archives: Vec<String> = Vec::new();
     let mut obfuscated_unknown: Vec<String> = Vec::new();
     let mut other_real_files = 0usize;
     let media_cat = is_media_category(category);
 
     for p in &all_files {
+        let fsize = p.metadata().map(|m| m.len()).unwrap_or(0);
         let name = p
             .file_name()
             .and_then(|n| n.to_str())
@@ -775,9 +805,11 @@ pub fn validate_postproc_output(
 
         if CONTENT_EXTS.contains(&ext.as_str()) {
             has_content = true;
+            content_bytes = content_bytes.saturating_add(fsize);
             continue;
         }
         if archive_re.is_match(&name) {
+            archive_bytes = archive_bytes.saturating_add(fsize);
             if unextracted_archives.len() < 4 {
                 unextracted_archives.push(name);
             }
@@ -793,6 +825,7 @@ pub fn validate_postproc_output(
                         | SniffedFormat::Zip
                 )
             ) {
+                archive_bytes = archive_bytes.saturating_add(fsize);
                 if unextracted_archives.len() < 4 {
                     unextracted_archives.push(name);
                 }
@@ -810,14 +843,15 @@ pub fn validate_postproc_output(
         other_real_files += 1;
     }
 
-    if has_content {
-        return Ok(());
-    }
-    if !unextracted_archives.is_empty() {
+    // Never treat a small sample video as a successful unpack if larger unextracted archives remain!
+    if !unextracted_archives.is_empty() && (!has_content || archive_bytes > content_bytes) {
         return Err(format!(
-            "Unextracted archive(s) remained after post-processing (missing PAR2 rename info or password): {}",
+            "Unextracted archive(s) remained after post-processing (missing PAR2/SFV rename info or password): {}",
             unextracted_archives.join(", ")
         ));
+    }
+    if has_content {
+        return Ok(());
     }
     if other_real_files == 0 && !obfuscated_unknown.is_empty() {
         return Err(format!(
@@ -1530,19 +1564,30 @@ mod tests {
         std::fs::write(dir.path().join("9_14"), &vol2).unwrap();
         std::fs::write(dir.path().join("2_14"), &vol1).unwrap();
 
-        let renames = reveal_obfuscated_archives_and_media(dir.path(), "Charmed.S05E03.1080p");
+        let renames = reveal_obfuscated_archives_and_media(dir.path(), "Charmed.S05E03.1080p", false);
         assert_eq!(renames.len(), 2);
         assert!(dir.path().join("Charmed.S05E03.1080p.part001.rar").exists());
         assert!(dir.path().join("Charmed.S05E03.1080p.part002.rar").exists());
 
-        // Standalone extensionless MKV
+        // Standalone extensionless MKV (no archives present) gets named after the job
         let dir2 = tempfile::tempdir().unwrap();
         let mut mkv = vec![0x1a, 0x45, 0xdf, 0xa3];
         mkv.extend_from_slice(&[0u8; 32]);
         std::fs::write(dir2.path().join("file_0000.bin"), &mkv).unwrap();
-        let r2 = reveal_obfuscated_archives_and_media(dir2.path(), "Charmed.S05E03.1080p");
+        let r2 = reveal_obfuscated_archives_and_media(dir2.path(), "Charmed.S05E03.1080p", true);
         assert_eq!(r2.len(), 1);
         assert!(dir2.path().join("Charmed.S05E03.1080p.mkv").exists());
+
+        // Extensionless sample MKV next to unextracted RAR4 blobs must NOT be promoted to episode name
+        let dir3 = tempfile::tempdir().unwrap();
+        let mut rar4 = Vec::from(*b"Rar!\x1a\x07\x00");
+        rar4.extend_from_slice(&[0u8; 256]);
+        std::fs::write(dir3.path().join("1_14"), &mkv).unwrap();
+        std::fs::write(dir3.path().join("2_14"), &rar4).unwrap();
+        std::fs::write(dir3.path().join("3_14"), &rar4).unwrap();
+        let r3 = reveal_obfuscated_archives_and_media(dir3.path(), "Charmed.S05E03.1080p", true);
+        assert!(r3.is_empty());
+        assert!(dir3.path().join("1_14").exists());
     }
 
     #[test]
@@ -1550,10 +1595,11 @@ mod tests {
         let empty = tempfile::tempdir().unwrap();
         assert!(validate_postproc_output(empty.path(), "tv", 3).is_err());
 
-        // Obfuscated unextracted RAR4 blobs (`2_14`, `3_14`) must fail cleanly
+        // Obfuscated unextracted RAR4 blobs (`2_14`, `3_14`) + tiny sample `.mkv` must STILL fail cleanly
         let obf = tempfile::tempdir().unwrap();
         let mut rar4 = Vec::from(*b"Rar!\x1a\x07\x00");
-        rar4.extend_from_slice(&[0u8; 32]);
+        rar4.extend_from_slice(&[0u8; 1024]);
+        std::fs::write(obf.path().join("sample.mkv"), b"tiny-sample").unwrap();
         std::fs::write(obf.path().join("2_14"), &rar4).unwrap();
         std::fs::write(obf.path().join("11_14"), b"info").unwrap();
         let err = validate_postproc_output(obf.path(), "tv", 3).unwrap_err();

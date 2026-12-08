@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Skipped quoted numeric/counter tokens (`"1/14"`, `"14"`) in NZB subject filename extraction (`nzb.rs`).
   - Expanded yEnc/UUencode `=ybegin name=` header filename upgrade (both pre-write and safe post-flush) to handle extensionless/counter names (`1_14`, `14`, etc.), not just `file_*.bin`.
   - Added magic-byte `PAR2\0PKT` detection and auto-renaming (`reveal_obfuscated_par2_files`) so extensionless PAR2 index & recovery files trigger full 16 KiB MD5 + IFSC slice-fallback deobfuscation and `par2` cleanup.
+  - Added extensionless **SFV CRC32 deobfuscation** (`sfv::deobfuscate_from_sfv`) using parallel hardware `crc32fast` + `rayon` to rename PAR2-less obfuscated RAR4/split volumes (`.rar`, `.r00`, `.r01`, ...) from embedded `.sfv` files.
+  - Guarded against promoting a small extensionless sample `.mkv` to the episode name or marking a job `Completed` when larger unextracted archive volumes remain.
   - Passed sibling non-index files directly to `par2cmdline-turbo` repair so damaged obfuscated files can still be matched and recovered.
   - Added magic-byte fallback sniffing for PAR2-less releases (single RAR/7z/ZIP, RAR5 multi-volume header part-number ordering, and extensionless MKV/MP4/AVI/FLAC/OGG/MPEG-TS) plus `.rar.001` split joining.
 - **Post-processing output eligibility guard**
