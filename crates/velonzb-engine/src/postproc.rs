@@ -125,8 +125,23 @@ where
             cmd.arg(extra);
         }
     }
-    cmd.arg(par2_index)
-        .current_dir(work_dir)
+    cmd.arg(par2_index);
+    // Pass sibling non-index files in work_dir so par2cmdline-turbo can match & recover
+    // damaged obfuscated/extensionless files whose 16 KiB MD5 changed.
+    if let Ok(entries) = std::fs::read_dir(work_dir) {
+        let mut extras: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p != par2_index)
+            .collect();
+        extras.sort();
+        for p in extras {
+            if let Some(name) = p.file_name() {
+                cmd.arg(name);
+            }
+        }
+    }
+    cmd.current_dir(work_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -239,7 +254,9 @@ pub fn join_split_files(dir: &Path, delete_parts: bool) -> Result<Vec<String>> {
         if let Some(caps) = re.captures(name) {
             let base = caps[1].to_string();
             let base_l = base.to_lowercase();
-            if base_l.ends_with(".7z") || base_l.ends_with(".zip") || base_l.ends_with(".rar") {
+            // `.7z.001` and `.zip.001` are extracted natively as split volumes by 7z;
+            // `.rar.001` splits (HJSplit-cut RARs) DO need joining so `unrar` can read them.
+            if base_l.ends_with(".7z") || base_l.ends_with(".zip") {
                 continue;
             }
             if let Ok(num) = caps[2].parse::<u32>() {
@@ -381,11 +398,469 @@ pub fn is_obfuscated_stem(stem: &str) -> bool {
             return true;
         }
     }
-    // Generic numeric or fallback filenames like `file_0001` or `1234567890`
+    // Generic numeric, counter (`1_14`), or fallback filenames like `file_0001` or `1234567890`
     if s.len() >= 6 && s.chars().all(|c| c.is_ascii_digit()) {
         return true;
     }
+    if velonzb_core::nzb::is_generic_or_counter_filename(s) {
+        return true;
+    }
     s.starts_with("file_") && s[5..].chars().all(|c| c.is_ascii_digit())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SniffedFormat {
+    Rar4,
+    Rar5 { volume_part: Option<u64> },
+    SevenZip,
+    Zip,
+    Mkv,
+    Mp4,
+    Avi,
+    Flac,
+    Ogg,
+    MpegTs,
+}
+
+fn read_rar5_vint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    for _ in 0..10 {
+        let b = *buf.get(*pos)?;
+        *pos += 1;
+        val |= ((b & 0x7F) as u64) << shift;
+        if (b & 0x80) == 0 {
+            return Some(val);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Reads the 1-based volume part number from a RAR 5.0 unencrypted main archive header.
+/// Returns `Some(1)` for the first volume, `Some(2)` for the second, etc., or `None` if single-volume/encrypted.
+fn parse_rar5_volume_part(buf: &[u8]) -> Option<u64> {
+    // 8-byte signature + 4-byte CRC32
+    if buf.len() < 16 || &buf[..8] != b"Rar!\x1a\x07\x01\x00" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let _hdr_size = read_rar5_vint(buf, &mut pos)?;
+    let hdr_type = read_rar5_vint(buf, &mut pos)?;
+    if hdr_type != 1 {
+        return None;
+    }
+    let hdr_flags = read_rar5_vint(buf, &mut pos)?;
+    if (hdr_flags & 0x0001) != 0 {
+        let _extra_size = read_rar5_vint(buf, &mut pos)?;
+    }
+    if (hdr_flags & 0x0002) != 0 {
+        let _data_size = read_rar5_vint(buf, &mut pos)?;
+    }
+    let archive_flags = read_rar5_vint(buf, &mut pos)?;
+    if (archive_flags & 0x0001) == 0 {
+        return None;
+    }
+    if (archive_flags & 0x0002) != 0 {
+        let vol_num = read_rar5_vint(buf, &mut pos)?;
+        Some(vol_num.saturating_add(1))
+    } else {
+        Some(1)
+    }
+}
+
+fn has_unrecognized_or_missing_ext(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return true;
+    };
+    let l = ext.to_ascii_lowercase();
+    if l.is_empty() || l == "bin" || l == "dat" || l == "tmp" || l == "part" {
+        return true;
+    }
+    // Pure numeric extensions like `.1`, `.2`, `.001` (after split join skipped non-contiguous sets)
+    l.chars().all(|c| c.is_ascii_digit())
+}
+
+fn sniff_file_magic(path: &Path) -> Option<SniffedFormat> {
+    use std::io::Read;
+    let meta_len = path.metadata().ok()?.len();
+    if meta_len < 12 {
+        return None;
+    }
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 64];
+    let n = f.read(&mut buf).ok()?;
+    let b = &buf[..n];
+
+    if n >= 8 && &b[..8] == b"Rar!\x1a\x07\x01\x00" {
+        return Some(SniffedFormat::Rar5 {
+            volume_part: parse_rar5_volume_part(b),
+        });
+    }
+    if n >= 7 && &b[..7] == b"Rar!\x1a\x07\x00" {
+        return Some(SniffedFormat::Rar4);
+    }
+    if n >= 6 && &b[..6] == b"7z\xbc\xaf\x27\x1c" {
+        return Some(SniffedFormat::SevenZip);
+    }
+    if n >= 4 && &b[..4] == b"PK\x03\x04" {
+        return Some(SniffedFormat::Zip);
+    }
+    if n >= 4 && &b[..4] == b"\x1a\x45\xdf\xa3" {
+        return Some(SniffedFormat::Mkv);
+    }
+    if n >= 12 && &b[4..8] == b"ftyp" {
+        return Some(SniffedFormat::Mp4);
+    }
+    if n >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"AVI " {
+        return Some(SniffedFormat::Avi);
+    }
+    if n >= 4 && &b[..4] == b"fLaC" {
+        return Some(SniffedFormat::Flac);
+    }
+    if n >= 4 && &b[..4] == b"OggS" {
+        return Some(SniffedFormat::Ogg);
+    }
+    // MPEG-TS sync byte `0x47` repeated every 188 bytes (require >= 10 MiB to avoid false positives)
+    if meta_len >= 10 * 1024 * 1024 && b[0] == 0x47 {
+        let mut ts = [0u8; 377];
+        ts[..n].copy_from_slice(b);
+        if f.read_exact(&mut ts[n..]).is_ok() && ts[188] == 0x47 && ts[376] == 0x47 {
+            return Some(SniffedFormat::MpegTs);
+        }
+    }
+    None
+}
+
+/// Magic-byte fallback for PAR2-less obfuscated/extensionless `-xpost` files (`1_14`, `file_0001.bin`, etc.).
+/// Restores extensions for single RAR/7z/ZIP archives, orders multi-volume RAR5 sets using embedded
+/// header volume numbers, and adds extensions to extensionless standalone media files.
+pub fn reveal_obfuscated_archives_and_media(dir: &Path, job_name: &str) -> Vec<(String, String)> {
+    let mut renames = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return renames;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && has_unrecognized_or_missing_ext(p))
+        .collect();
+    paths.sort();
+
+    let clean_job = velonzb_core::nzb::sanitize_filename(job_name);
+    let safe_base = if clean_job.len() >= 4 && !is_obfuscated_stem(&clean_job) {
+        clean_job
+    } else {
+        "release".to_string()
+    };
+
+    let mut rar_files: Vec<(PathBuf, SniffedFormat)> = Vec::new();
+    let mut sz_files: Vec<PathBuf> = Vec::new();
+    let mut zip_files: Vec<PathBuf> = Vec::new();
+    let mut media_files: Vec<(u64, PathBuf, &'static str)> = Vec::new();
+
+    for p in paths {
+        let Some(fmt) = sniff_file_magic(&p) else {
+            continue;
+        };
+        match fmt {
+            SniffedFormat::Rar4 | SniffedFormat::Rar5 { .. } => rar_files.push((p, fmt)),
+            SniffedFormat::SevenZip => sz_files.push(p),
+            SniffedFormat::Zip => zip_files.push(p),
+            SniffedFormat::Mkv => {
+                media_files.push((p.metadata().map(|m| m.len()).unwrap_or(0), p, "mkv"))
+            }
+            SniffedFormat::Mp4 => {
+                media_files.push((p.metadata().map(|m| m.len()).unwrap_or(0), p, "mp4"))
+            }
+            SniffedFormat::Avi => {
+                media_files.push((p.metadata().map(|m| m.len()).unwrap_or(0), p, "avi"))
+            }
+            SniffedFormat::Flac => {
+                media_files.push((p.metadata().map(|m| m.len()).unwrap_or(0), p, "flac"))
+            }
+            SniffedFormat::Ogg => {
+                media_files.push((p.metadata().map(|m| m.len()).unwrap_or(0), p, "ogg"))
+            }
+            SniffedFormat::MpegTs => {
+                media_files.push((p.metadata().map(|m| m.len()).unwrap_or(0), p, "ts"))
+            }
+        }
+    }
+
+    if rar_files.len() == 1 {
+        let (p, _) = &rar_files[0];
+        if let Some(pair) = rename_with_unique_ext(dir, p, "rar") {
+            renames.push(pair);
+        }
+    } else if rar_files.len() > 1 {
+        // Multi-volume RAR5 sets carry explicit 1-based volume indices in their main archive header
+        let mut rar5_parts: Vec<(u64, PathBuf)> = Vec::new();
+        let mut seen_parts = HashSet::new();
+        let mut all_rar5_numbered = true;
+        for (p, fmt) in &rar_files {
+            if let SniffedFormat::Rar5 {
+                volume_part: Some(part),
+            } = fmt
+            {
+                if seen_parts.insert(*part) {
+                    rar5_parts.push((*part, p.clone()));
+                    continue;
+                }
+            }
+            all_rar5_numbered = false;
+            break;
+        }
+        if all_rar5_numbered && seen_parts.contains(&1) {
+            rar5_parts.sort_by_key(|(part, _)| *part);
+            for (part, p) in rar5_parts {
+                let target_name = format!("{safe_base}.part{part:03}.rar");
+                let target = dir.join(&target_name);
+                if !target.exists() {
+                    let old = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    if std::fs::rename(&p, &target).is_ok() {
+                        renames.push((old, target_name));
+                    }
+                }
+            }
+        }
+    }
+
+    if sz_files.len() == 1 {
+        if let Some(pair) = rename_with_unique_ext(dir, &sz_files[0], "7z") {
+            renames.push(pair);
+        }
+    }
+    if zip_files.len() == 1 {
+        if let Some(pair) = rename_with_unique_ext(dir, &zip_files[0], "zip") {
+            renames.push(pair);
+        }
+    }
+
+    // Rename extensionless media files (largest gets `<job_name>.<ext>` when safe)
+    media_files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (idx, (_, p, ext)) in media_files.into_iter().enumerate() {
+        let old = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if idx == 0 && safe_base != "release" {
+            let target_name = format!("{safe_base}.{ext}");
+            let target = dir.join(&target_name);
+            if !target.exists() && std::fs::rename(&p, &target).is_ok() {
+                renames.push((old, target_name));
+                continue;
+            }
+        }
+        if let Some(pair) = rename_with_unique_ext(dir, &p, ext) {
+            renames.push(pair);
+        }
+    }
+
+    renames
+}
+
+fn rename_with_unique_ext(dir: &Path, path: &Path, ext: &str) -> Option<(String, String)> {
+    let old = path.file_name()?.to_str()?.to_string();
+    let base = old
+        .strip_suffix(".bin")
+        .or_else(|| old.strip_suffix(".BIN"))
+        .unwrap_or(&old);
+    let mut name = format!("{base}.{ext}");
+    let mut dst = dir.join(&name);
+    let mut n = 1u32;
+    while dst.exists() {
+        name = format!("{base}_{n}.{ext}");
+        dst = dir.join(&name);
+        n += 1;
+    }
+    std::fs::rename(path, &dst).ok()?;
+    Some((old, name))
+}
+
+fn is_media_category(category: &str) -> bool {
+    let c = category.trim().to_ascii_lowercase();
+    matches!(
+        c.as_str(),
+        "tv" | "movies"
+            | "movie"
+            | "anime"
+            | "sonarr"
+            | "radarr"
+            | "whisparr"
+            | "series"
+            | "shows"
+            | "hd"
+            | "uhd"
+            | "4k"
+            | "music"
+            | "audio"
+            | "lidarr"
+            | "books"
+            | "ebooks"
+            | "readarr"
+            | "audiobooks"
+            | "comics"
+            | "xxx"
+    )
+}
+
+/// Validates that post-processing produced importable files when unpack (`pp_option >= 2`) was requested.
+/// Failing here instead of reporting `Completed` allows Sonarr/Radarr to immediately blocklist and grab
+/// the next candidate rather than leaving stuck yellow "No files found are eligible for import" items.
+pub fn validate_postproc_output(
+    dir: &Path,
+    category: &str,
+    pp_option: i32,
+) -> std::result::Result<(), String> {
+    if pp_option < 2 {
+        return Ok(());
+    }
+
+    const CONTENT_EXTS: &[&str] = &[
+        "mkv", "mp4", "avi", "m4v", "ts", "m2ts", "mov", "wmv", "webm", "mpg", "mpeg", "vob",
+        "flv", "ogv", "iso", "img", "flac", "mp3", "m4a", "aac", "ogg", "opus", "wav", "alac",
+        "wma", "epub", "mobi", "azw3", "pdf", "cbz", "cbr", "djvu", "m4b",
+    ];
+    const ALWAYS_METADATA_EXTS: &[&str] = &[
+        "nfo", "sfv", "md5", "sha1", "sha256", "srr", "srs", "nzb", "par2", "rev", "diz", "url",
+        "lnk",
+    ];
+    const NON_MEDIA_EXTS: &[&str] = &[
+        "txt", "jpg", "jpeg", "png", "gif", "bmp", "webp", "html", "htm", "xml", "srt", "sub",
+        "idx", "ass", "vtt", "sup", "exe", "bat", "cmd", "scr", "vbs", "com", "pif", "msi",
+    ];
+    static ARCHIVE_RE: OnceLock<Regex> = OnceLock::new();
+    let archive_re = ARCHIVE_RE.get_or_init(|| {
+        Regex::new(r"(?i)\.(rar|r\d{2,3}|s\d{2}|zip|z\d{2}|7z|7z\.\d{3}|zip\.\d{3}|rar\.\d{3})$")
+            .unwrap()
+    });
+
+    let mut has_disc_dir = false;
+    let mut all_files: Vec<PathBuf> = Vec::new();
+    collect_non_empty_files(dir, &mut all_files, &mut has_disc_dir);
+
+    if has_disc_dir {
+        return Ok(());
+    }
+    if all_files.is_empty() {
+        return Err("No eligible files found after post-processing (empty output folder)".into());
+    }
+
+    let mut has_content = false;
+    let mut unextracted_archives: Vec<String> = Vec::new();
+    let mut obfuscated_unknown: Vec<String> = Vec::new();
+    let mut other_real_files = 0usize;
+    let media_cat = is_media_category(category);
+
+    for p in &all_files {
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        if CONTENT_EXTS.contains(&ext.as_str()) {
+            has_content = true;
+            continue;
+        }
+        if archive_re.is_match(&name) {
+            if unextracted_archives.len() < 4 {
+                unextracted_archives.push(name);
+            }
+            continue;
+        }
+        if has_unrecognized_or_missing_ext(p) {
+            if matches!(
+                sniff_file_magic(p),
+                Some(
+                    SniffedFormat::Rar4
+                        | SniffedFormat::Rar5 { .. }
+                        | SniffedFormat::SevenZip
+                        | SniffedFormat::Zip
+                )
+            ) {
+                if unextracted_archives.len() < 4 {
+                    unextracted_archives.push(name);
+                }
+            } else if obfuscated_unknown.len() < 4 {
+                obfuscated_unknown.push(name);
+            }
+            continue;
+        }
+        if ALWAYS_METADATA_EXTS.contains(&ext.as_str()) {
+            continue;
+        }
+        if media_cat && NON_MEDIA_EXTS.contains(&ext.as_str()) {
+            continue;
+        }
+        other_real_files += 1;
+    }
+
+    if has_content {
+        return Ok(());
+    }
+    if !unextracted_archives.is_empty() {
+        return Err(format!(
+            "Unextracted archive(s) remained after post-processing (missing PAR2 rename info or password): {}",
+            unextracted_archives.join(", ")
+        ));
+    }
+    if other_real_files == 0 && !obfuscated_unknown.is_empty() {
+        return Err(format!(
+            "No eligible files found after post-processing (only unrecognized/obfuscated files remained: {})",
+            obfuscated_unknown.join(", ")
+        ));
+    }
+    if other_real_files == 0 {
+        return Err(if media_cat {
+            format!(
+                "No eligible media files found in category '{category}' after post-processing"
+            )
+        } else {
+            "No eligible files found after post-processing (only metadata/junk files remained)"
+                .into()
+        });
+    }
+    Ok(())
+}
+
+fn collect_non_empty_files(dir: &Path, out: &mut Vec<PathBuf>, has_disc_dir: &mut bool) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let dname = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if dname.starts_with('_') {
+                continue;
+            }
+            if dname == "bdmv" || dname == "video_ts" || dname == "audio_ts" {
+                *has_disc_dir = true;
+            }
+            collect_non_empty_files(&p, out, has_disc_dir);
+        } else if p.is_file() && p.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+            out.push(p);
+        }
+    }
 }
 
 fn collect_files_by_ext(dir: &Path, exts: &[&str], out: &mut Vec<(u64, PathBuf)>) {
@@ -1040,5 +1515,62 @@ mod tests {
 
         let hits = find_unwanted_files(dir.path(), &["exe".into(), ".bat".into()]);
         assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn reveals_extensionless_rar5_volumes_and_mkv() {
+        // Multi-volume RAR5 (unencrypted main header type=1, archive_flags volume=0x01, vol_num=0x02)
+        let dir = tempfile::tempdir().unwrap();
+        let mut vol1 = Vec::from(*b"Rar!\x1a\x07\x01\x00");
+        vol1.extend_from_slice(&[0u8; 4]); // crc
+        vol1.extend_from_slice(&[3, 1, 0, 0x01]); // size=3, type=1, flags=0, archive_flags=volume
+        let mut vol2 = Vec::from(*b"Rar!\x1a\x07\x01\x00");
+        vol2.extend_from_slice(&[0u8; 4]);
+        vol2.extend_from_slice(&[4, 1, 0, 0x03, 1]); // archive_flags=volume|vol_num, vol_num=1 -> part002
+        std::fs::write(dir.path().join("9_14"), &vol2).unwrap();
+        std::fs::write(dir.path().join("2_14"), &vol1).unwrap();
+
+        let renames = reveal_obfuscated_archives_and_media(dir.path(), "Charmed.S05E03.1080p");
+        assert_eq!(renames.len(), 2);
+        assert!(dir.path().join("Charmed.S05E03.1080p.part001.rar").exists());
+        assert!(dir.path().join("Charmed.S05E03.1080p.part002.rar").exists());
+
+        // Standalone extensionless MKV
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut mkv = vec![0x1a, 0x45, 0xdf, 0xa3];
+        mkv.extend_from_slice(&[0u8; 32]);
+        std::fs::write(dir2.path().join("file_0000.bin"), &mkv).unwrap();
+        let r2 = reveal_obfuscated_archives_and_media(dir2.path(), "Charmed.S05E03.1080p");
+        assert_eq!(r2.len(), 1);
+        assert!(dir2.path().join("Charmed.S05E03.1080p.mkv").exists());
+    }
+
+    #[test]
+    fn validates_postproc_output_catches_stuck_xpost_and_allows_media() {
+        let empty = tempfile::tempdir().unwrap();
+        assert!(validate_postproc_output(empty.path(), "tv", 3).is_err());
+
+        // Obfuscated unextracted RAR4 blobs (`2_14`, `3_14`) must fail cleanly
+        let obf = tempfile::tempdir().unwrap();
+        let mut rar4 = Vec::from(*b"Rar!\x1a\x07\x00");
+        rar4.extend_from_slice(&[0u8; 32]);
+        std::fs::write(obf.path().join("2_14"), &rar4).unwrap();
+        std::fs::write(obf.path().join("11_14"), b"info").unwrap();
+        let err = validate_postproc_output(obf.path(), "tv", 3).unwrap_err();
+        assert!(err.contains("Unextracted archive"));
+
+        // Metadata/exe-only in `tv` fails, while `.exe` in `software` is allowed
+        let meta = tempfile::tempdir().unwrap();
+        std::fs::write(meta.path().join("fake.exe"), b"MZ1234567890").unwrap();
+        assert!(validate_postproc_output(meta.path(), "tv", 3).is_err());
+        assert!(validate_postproc_output(meta.path(), "software", 3).is_ok());
+
+        // Valid `.mkv` in `tv` succeeds
+        let ok_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ok_dir.path().join("Charmed.S05E03.mkv"), b"video").unwrap();
+        assert!(validate_postproc_output(ok_dir.path(), "tv", 3).is_ok());
+
+        // Download-only (pp_option < 2) bypasses validation
+        assert!(validate_postproc_output(obf.path(), "tv", 0).is_ok());
     }
 }

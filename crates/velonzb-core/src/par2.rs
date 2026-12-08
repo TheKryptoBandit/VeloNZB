@@ -72,17 +72,86 @@ pub struct Par2VerifyReport {
     pub index_file: Option<PathBuf>,
 }
 
-/// Scans a directory for `.par2` files, parses valid PAR2 2.0 packets, and merges them by recovery set ID.
+/// Returns `true` if `path` starts with the PAR2 2.0 packet magic (`PAR2\0PKT`).
+/// If the initial header bytes are all zeroes (e.g. a missing first segment on a recovery volume),
+/// scans up to the first 64 KiB for a valid packet magic marker.
+pub fn file_has_par2_magic(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 8];
+    if f.read_exact(&mut head).is_err() {
+        return false;
+    }
+    if &head == PAR2_MAGIC {
+        return true;
+    }
+    if head.iter().all(|&b| b == 0) {
+        let mut buf = vec![0u8; 65536];
+        if let Ok(n) = f.read(&mut buf) {
+            return n >= 8 && buf[..n].windows(8).any(|w| w == PAR2_MAGIC);
+        }
+    }
+    false
+}
+
+/// Scans `dir` for obfuscated/extensionless files (e.g. `14`, `1_14`, `file_0013.bin`) whose binary
+/// contents are valid PAR2 2.0 packets (`PAR2\0PKT`) and appends `.par2` so both `par2cmdline-turbo`
+/// repair and post-processing `.par2` cleanup work cleanly.
+pub fn reveal_obfuscated_par2_files(dir: &Path) -> Vec<(String, String)> {
+    let mut renamed = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return renamed;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    paths.sort();
+
+    for path in paths {
+        let has_par2_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("par2"))
+            .unwrap_or(false);
+        if has_par2_ext || !file_has_par2_magic(&path) {
+            continue;
+        }
+        let Some(old_name) = path.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()) else {
+            continue;
+        };
+        let mut candidate_name = format!("{old_name}.par2");
+        let mut candidate_path = dir.join(&candidate_name);
+        let mut idx = 1u32;
+        while candidate_path.exists() {
+            candidate_name = format!("{old_name}_{idx}.par2");
+            candidate_path = dir.join(&candidate_name);
+            idx += 1;
+        }
+        if std::fs::rename(&path, &candidate_path).is_ok() {
+            renamed.push((old_name, candidate_name));
+        }
+    }
+    renamed
+}
+
+/// Scans a directory for PAR2 files (matching `.par2` extension OR `PAR2\0PKT` magic bytes),
+/// parses valid PAR2 2.0 packets, and merges them by recovery set ID.
 pub fn load_par2_sets(dir: &Path) -> Result<Vec<Par2Set>> {
     let mut par2_paths = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         if path.is_file() {
-            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                if ext.eq_ignore_ascii_case("par2") {
-                    par2_paths.push(path);
-                }
+            let is_ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("par2"))
+                .unwrap_or(false);
+            if is_ext || file_has_par2_magic(&path) {
+                par2_paths.push(path);
             }
         }
     }
@@ -315,9 +384,12 @@ impl Par2Set {
             self.recovery_file_ids.clone()
         };
 
+        // Include non-recovery files from FileDesc (e.g. .nfo/.sfv) when renaming obfuscated releases
+        let all_known_ids: Vec<[u8; 16]> = self.files.keys().copied().collect();
+
         // Build lookup index of non-par2 files by (size, hash_16k) only if any expected filename is missing
         let mut any_missing_by_name = false;
-        for id in &target_ids {
+        for id in &all_known_ids {
             if let Some(desc) = self.files.get(id) {
                 let candidate = safe_join(dir, &desc.file_name);
                 if !candidate.exists() {
@@ -332,16 +404,18 @@ impl Par2Set {
 
         if any_missing_by_name {
             let mut by_sig: HashMap<(u64, [u8; 16]), PathBuf> = HashMap::new();
+            let mut unmatched_by_len: HashMap<u64, Vec<PathBuf>> = HashMap::new();
             let expected_names: std::collections::HashSet<String> = self
                 .files
                 .values()
                 .map(|d| d.file_name.to_lowercase())
                 .collect();
+            let par2_set: std::collections::HashSet<&PathBuf> = self.par2_files.iter().collect();
 
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if !path.is_file() {
+                    if !path.is_file() || par2_set.contains(&path) {
                         continue;
                     }
                     let fname = path
@@ -353,16 +427,21 @@ impl Par2Set {
                         continue;
                     }
                     if let Ok(sig) = compute_file_16k_sig(&path) {
+                        unmatched_by_len.entry(sig.0).or_default().push(path.clone());
                         by_sig.insert(sig, path);
                     }
                 }
             }
 
-            for id in &target_ids {
+            let mut claimed: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
+            // Pass 1: exact (file_length, 16 KiB MD5) match
+            for id in &all_known_ids {
                 if let Some(desc) = self.files.get(id) {
                     let expected_path = safe_join(dir, &desc.file_name);
                     if !expected_path.exists() {
                         if let Some(found_path) = by_sig.remove(&(desc.file_length, desc.hash_16k)) {
+                            claimed.insert(found_path.clone());
                             if auto_rename_obfuscated {
                                 if let Some(parent) = expected_path.parent() {
                                     let _ = std::fs::create_dir_all(parent);
@@ -381,6 +460,58 @@ impl Par2Set {
                             obfuscated_matches.insert(*id, found_path);
                         }
                     }
+                }
+            }
+
+            // Pass 2: if a damaged obfuscated file had a corrupted byte inside its first 16 KiB,
+            // match it against IFSC slice checksums so it can still be renamed & repaired cleanly.
+            for id in &target_ids {
+                if obfuscated_matches.contains_key(id) {
+                    continue;
+                }
+                let Some(desc) = self.files.get(id) else {
+                    continue;
+                };
+                let expected_path = safe_join(dir, &desc.file_name);
+                if expected_path.exists() {
+                    continue;
+                }
+                let Some(checksums) = self.slice_checksums.get(id) else {
+                    continue;
+                };
+                if checksums.is_empty() {
+                    continue;
+                }
+                let mut best: Option<(u32, PathBuf)> = None;
+                if let Some(cands) = unmatched_by_len.get(&desc.file_length) {
+                    for cand in cands {
+                        if claimed.contains(cand) {
+                            continue;
+                        }
+                        let valid = count_valid_slices(cand, self.slice_size, checksums).unwrap_or(0);
+                        if valid > 0 && best.as_ref().map(|(b, _)| valid > *b).unwrap_or(true) {
+                            best = Some((valid, cand.clone()));
+                        }
+                    }
+                }
+                if let Some((_, found_path)) = best {
+                    claimed.insert(found_path.clone());
+                    if auto_rename_obfuscated {
+                        if let Some(parent) = expected_path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if std::fs::rename(&found_path, &expected_path).is_ok() {
+                            let old_name = found_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            renames_applied.push((old_name, desc.file_name.clone()));
+                            obfuscated_matches.insert(*id, expected_path);
+                            continue;
+                        }
+                    }
+                    obfuscated_matches.insert(*id, found_path);
                 }
             }
         }
@@ -876,6 +1007,21 @@ mod tests {
         let report3 = sets[0].verify_directory(dir.path(), false).unwrap();
         assert!(report3.repair_needed);
         assert_eq!(report3.valid_slices, 2, "rolling CRC32 should recover both shifted full slices");
+
+        // Extensionless obfuscated PAR2 index (`14`) + extensionless obfuscated data file (`2_14`):
+        // mirrors real-world `-xpost` releases without `.par2` extension!
+        let dir2 = tempfile::tempdir().unwrap();
+        let par2_bytes = std::fs::read(dir.path().join("movie.par2")).unwrap();
+        std::fs::write(dir2.path().join("14"), &par2_bytes).unwrap();
+        std::fs::write(dir2.path().join("2_14"), &data).unwrap();
+        let par2_renames = reveal_obfuscated_par2_files(dir2.path());
+        assert_eq!(par2_renames, vec![("14".to_string(), "14.par2".to_string())]);
+        let sets2 = load_par2_sets(dir2.path()).unwrap();
+        assert_eq!(sets2.len(), 1);
+        let rep_xpost = sets2[0].verify_directory(dir2.path(), true).unwrap();
+        assert!(!rep_xpost.repair_needed);
+        assert_eq!(rep_xpost.intact_files, 1);
+        assert!(dir2.path().join("movie.mkv").exists());
     }
 
     #[test]

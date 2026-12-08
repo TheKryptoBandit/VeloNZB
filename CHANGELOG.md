@@ -5,6 +5,21 @@ All notable changes to **VeloNZB** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed & Improved
+- **Obfuscated `-xpost` PAR2 & archive handling**
+  - Skipped quoted numeric/counter tokens (`"1/14"`, `"14"`) in NZB subject filename extraction (`nzb.rs`).
+  - Expanded yEnc/UUencode `=ybegin name=` header filename upgrade (both pre-write and safe post-flush) to handle extensionless/counter names (`1_14`, `14`, etc.), not just `file_*.bin`.
+  - Added magic-byte `PAR2\0PKT` detection and auto-renaming (`reveal_obfuscated_par2_files`) so extensionless PAR2 index & recovery files trigger full 16 KiB MD5 + IFSC slice-fallback deobfuscation and `par2` cleanup.
+  - Passed sibling non-index files directly to `par2cmdline-turbo` repair so damaged obfuscated files can still be matched and recovered.
+  - Added magic-byte fallback sniffing for PAR2-less releases (single RAR/7z/ZIP, RAR5 multi-volume header part-number ordering, and extensionless MKV/MP4/AVI/FLAC/OGG/MPEG-TS) plus `.rar.001` split joining.
+- **Post-processing output eligibility guard**
+  - Automatically fails jobs (`pp_option >= 2`) instead of marking them `Completed` when output folders are empty, contain leftover unextracted archives (by extension or magic bytes), hold only unrecognized obfuscated files, or contain only metadata/non-media junk in media categories — letting Sonarr/Radarr immediately blocklist and grab the next candidate instead of piling up stuck imports.
+- **NNTP connection pool & logging polish**
+  - Transparently retries batches when a reused idle TLS socket closes without `close_notify` (`UnexpectedEof` / `ConnectionReset` / `BrokenPipe`) instead of counting a failed article, and tightened default idle socket TTL to `45s`.
+  - Included the exact NNTP error reply in `auto_pipeline_fallback` warnings and mirrored Smart PAR2 Hold / repair milestones directly to `docker logs`.
+
 ## [0.1.0] - 2026-12-07
 
 Initial public release of **VeloNZB** — a high-performance, SIMD-accelerated Usenet NZB downloader written in Rust with an embedded React + TypeScript Web UI and drop-in SABnzbd API compatibility.

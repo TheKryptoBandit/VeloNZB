@@ -375,15 +375,57 @@ pub fn strip_nzb_extension(name: &str) -> &str {
     }
 }
 
+/// Returns `true` for generic placeholder names (`file_0001.bin`) or extensionless
+/// numeric/counter names (`14`, `1_14`, `1/14`) commonly emitted by obfuscated `-xpost` subjects.
+pub fn is_generic_or_counter_filename(name: &str) -> bool {
+    let t = name.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if t.starts_with("file_") && t.ends_with(".bin") {
+        return true;
+    }
+    if t.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if let Some((a, b)) = t.split_once('/').or_else(|| t.split_once('_')) {
+        return !a.is_empty()
+            && !b.is_empty()
+            && a.chars().all(|c| c.is_ascii_digit())
+            && b.chars().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
 pub fn extract_filename_from_subject(subject: &str, index: usize) -> String {
     static QUOTED: OnceLock<Regex> = OnceLock::new();
     static YENC: OnceLock<Regex> = OnceLock::new();
 
     let quoted = QUOTED.get_or_init(|| Regex::new(r#""([^"]+)""#).unwrap());
-    if let Some(caps) = quoted.captures_iter(subject).last() {
-        let candidate = sanitize_filename(caps[1].trim());
-        if !candidate.is_empty() {
+    let quoted_vals: Vec<&str> = quoted
+        .captures_iter(subject)
+        .filter_map(|c| c.get(1).map(|m| m.as_str().trim()))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    // Prefer the last quoted token containing a real extension (avoids grabbing `"1/14"` or `"14"` counters)
+    for raw in quoted_vals.iter().rev() {
+        let candidate = sanitize_filename(raw);
+        if candidate.contains('.')
+            && !candidate.starts_with('.')
+            && !candidate.ends_with('.')
+            && !is_generic_or_counter_filename(raw)
+        {
             return candidate;
+        }
+    }
+    // Secondary quoted match: extensionless string as long as it isn't a pure `N/M` or numeric counter
+    for raw in quoted_vals.iter().rev() {
+        if !is_generic_or_counter_filename(raw) {
+            let candidate = sanitize_filename(raw);
+            if !candidate.is_empty() {
+                return candidate;
+            }
         }
     }
 
@@ -398,7 +440,7 @@ pub fn extract_filename_from_subject(subject: &str, index: usize) -> String {
     // Fallback: last token containing a dot
     for tok in subject.split_whitespace().rev() {
         let cleaned = tok.trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | '"' | '\''));
-        if cleaned.contains('.') && !cleaned.starts_with('.') && cleaned.len() >= 3 {
+        if cleaned.contains('.') && !cleaned.starts_with('.') && !cleaned.ends_with('.') && cleaned.len() >= 3 {
             let s = sanitize_filename(cleaned);
             if !s.is_empty() {
                 return s;
@@ -578,5 +620,25 @@ mod tests {
         let gz = enc.finish().unwrap();
         let parsed = parse_nzb_bytes(&gz, "ubuntu.nzb.gz").unwrap();
         assert_eq!(parsed.files.len(), 4);
+    }
+
+    #[test]
+    fn skips_quoted_xpost_counter_tokens() {
+        assert_eq!(
+            extract_filename_from_subject(r#"ab12cd "1/14" yEnc (1/50)"#, 0),
+            "file_0000.bin"
+        );
+        assert_eq!(
+            extract_filename_from_subject(r#"ab12cd "14" yEnc (1/1)"#, 13),
+            "file_0013.bin"
+        );
+        assert_eq!(
+            extract_filename_from_subject(r#""show.part01.rar" "2/14" yEnc (1/50)"#, 1),
+            "show.part01.rar"
+        );
+        assert!(is_generic_or_counter_filename("1_14"));
+        assert!(is_generic_or_counter_filename("14"));
+        assert!(is_generic_or_counter_filename("file_0003.bin"));
+        assert!(!is_generic_or_counter_filename("movie.mkv"));
     }
 }

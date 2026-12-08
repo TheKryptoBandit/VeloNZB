@@ -68,6 +68,7 @@ struct ActiveJobRuntime {
     download_start: Mutex<Option<Instant>>,
     download_elapsed_secs: Mutex<f64>,
     pending_db_segments: Mutex<Vec<(i64, SegmentState)>>,
+    header_names: DashMap<i64, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2213,6 +2214,7 @@ impl DownloadManager {
             download_start: Mutex::new(None),
             download_elapsed_secs: Mutex::new(0.0),
             pending_db_segments: Mutex::new(Vec::new()),
+            header_names: DashMap::new(),
         });
         self.active_jobs.insert(job.id.clone(), Arc::clone(&rt));
         Ok(rt)
@@ -2358,21 +2360,41 @@ impl DownloadManager {
                 }
             }
             Err(e) => {
+                let was_reused = pooled.is_reused();
                 pooled.discard();
                 self.router.dec_active(&srv.id);
 
                 let auto_fb = self.config.read().engine.auto_pipeline_fallback;
                 let is_transient_limit = matches!(e, VeloError::ServerUnavailable(_));
+                let is_stale_idle_close = was_reused
+                    && matches!(
+                        e,
+                        VeloError::Io(ref ioe)
+                            if matches!(
+                                ioe.kind(),
+                                std::io::ErrorKind::UnexpectedEof
+                                    | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::BrokenPipe
+                                    | std::io::ErrorKind::ConnectionAborted
+                            )
+                    );
 
-                // Auto-downgrade pipeline depth to 1 if a server rejects batched BODY commands
-                if auto_fb && batch_len > 1 && matches!(e, VeloError::NntpProtocol(_)) {
+                if is_stale_idle_close {
+                    // Server silently closed an idle keep-alive/TLS socket without close_notify;
+                    // discard & re-queue seamlessly without penalizing server health or retries.
+                    tracing::debug!(
+                        server = %srv.name,
+                        error = %e,
+                        "Discarded stale idle NNTP socket; retrying batch on fresh connection"
+                    );
+                } else if auto_fb && batch_len > 1 && matches!(e, VeloError::NntpProtocol(_)) {
                     let prev = self.server_pipeline_override.insert(srv.id.clone(), 1);
                     if prev != Some(1) {
                         self.telemetry.push_log(
                             "WARN",
                             "nntp",
                             format!(
-                                "Server '{}' rejected pipelined batch ({batch_len}x); auto-falling back to 1x sequential BODY",
+                                "Server '{}' rejected pipelined batch ({batch_len}x: {e}); auto-falling back to 1x sequential BODY",
                                 srv.name
                             ),
                         );
@@ -2404,7 +2426,7 @@ impl DownloadManager {
                 // Re-queue batch segments
                 let mut pq = rt.pending.lock();
                 for mut item in batch.into_iter().rev() {
-                    if !is_transient_limit {
+                    if !is_transient_limit && !is_stale_idle_close {
                         item.retries += 1;
                         if item.retries > max_retries {
                             item.tried_servers.insert(srv.id.clone());
@@ -2719,6 +2741,32 @@ impl DownloadManager {
         let job_snap = rt.job.lock().clone();
         let inc_dir = PathBuf::from(&job_snap.incomplete_path);
 
+        // Apply any decoded yEnc/UUencode header filename hints for extensionless/counter files
+        // safely now that all disk write buffers for this job are flushed.
+        for entry in rt.header_names.iter() {
+            let fid = *entry.key();
+            let hint = entry.value().clone();
+            if let Some(mut f) = rt.files.get_mut(&fid) {
+                let needs_upgrade = nzb::is_generic_or_counter_filename(&f.filename)
+                    || !f.filename.contains('.');
+                if needs_upgrade && hint != f.filename && hint.contains('.') {
+                    let old_path = inc_dir.join(&f.filename);
+                    let new_path = inc_dir.join(&hint);
+                    if old_path.is_file() && !new_path.exists() && std::fs::rename(&old_path, &new_path).is_ok() {
+                        let old_name = f.filename.clone();
+                        f.filename = hint.clone();
+                        let _ = self.db.update_file_filename(fid, &hint);
+                        self.push_stage_log(
+                            rt,
+                            "deobfuscate",
+                            format!("Applied yEnc header name {old_name} -> {hint}"),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+
         let mut verify_secs = 0.0f64;
         let mut repair_secs = 0.0f64;
         let mut unpack_secs = 0.0f64;
@@ -2736,19 +2784,48 @@ impl DownloadManager {
             let t_ver = Instant::now();
             let dir_c = inc_dir.clone();
             let deob = cfg.engine.deobfuscate_filenames;
-            let verify_res = tokio::task::spawn_blocking(move || -> Result<Vec<par2::Par2VerifyReport>> {
-                let sets = par2::load_par2_sets(&dir_c)?;
-                let mut reports = Vec::new();
-                for s in sets {
-                    reports.push(s.verify_directory(&dir_c, deob)?);
-                }
-                Ok(reports)
-            })
+            let verify_res = tokio::task::spawn_blocking(
+                move || -> Result<(Vec<(String, String)>, Vec<par2::Par2VerifyReport>)> {
+                    // Rename obfuscated/extensionless files carrying `PAR2\0PKT` magic (e.g. `14`, `1_14`)
+                    let par2_revealed = par2::reveal_obfuscated_par2_files(&dir_c);
+                    let sets = par2::load_par2_sets(&dir_c)?;
+                    let mut reports = Vec::new();
+                    for s in sets {
+                        reports.push(s.verify_directory(&dir_c, deob)?);
+                    }
+                    Ok((par2_revealed, reports))
+                },
+            )
             .await;
 
             verify_secs = t_ver.elapsed().as_secs_f64();
-            if let Ok(Ok(reports)) = verify_res {
+            if let Ok(Ok((par2_revealed, reports))) = verify_res {
+                if !par2_revealed.is_empty() {
+                    self.telemetry.push_log(
+                        "INFO",
+                        "par2",
+                        format!(
+                            "'{}': identified {} obfuscated PAR2 file(s) by magic bytes",
+                            job_snap.name,
+                            par2_revealed.len()
+                        ),
+                    );
+                    for (old, new) in par2_revealed {
+                        self.push_stage_log(rt, "deobfuscate", format!("PAR2 magic {old} -> {new}"), None);
+                    }
+                }
                 for rep in reports {
+                    if !rep.renames_applied.is_empty() {
+                        self.telemetry.push_log(
+                            "INFO",
+                            "par2",
+                            format!(
+                                "'{}': deobfuscated {} file(s) via PAR2 signatures",
+                                job_snap.name,
+                                rep.renames_applied.len()
+                            ),
+                        );
+                    }
                     for (old, new) in &rep.renames_applied {
                         self.push_stage_log(rt, "deobfuscate", format!("Renamed {old} -> {new}"), None);
                     }
@@ -2761,15 +2838,16 @@ impl DownloadManager {
                                 self.db.unhold_par2_files(&job_snap.id, deficit)
                             {
                                 if released_cnt > 0 {
-                                    self.push_stage_log(
-                                        rt,
-                                        "par2_hold",
-                                        format!(
-                                            "Unholding {released_cnt} PAR2 recovery file(s) ({:.1} MiB) for {deficit} needed block(s)",
-                                            released_bytes as f64 / (1024.0 * 1024.0)
-                                        ),
-                                        None,
+                                    let unhold_msg = format!(
+                                        "Unholding {released_cnt} PAR2 recovery file(s) ({:.1} MiB) for {deficit} needed block(s)",
+                                        released_bytes as f64 / (1024.0 * 1024.0)
                                     );
+                                    self.telemetry.push_log(
+                                        "INFO",
+                                        "par2",
+                                        format!("'{}': {unhold_msg}", job_snap.name),
+                                    );
+                                    self.push_stage_log(rt, "par2_hold", unhold_msg, None);
                                     if let Ok(fresh_files) = self.db.list_job_files(&job_snap.id) {
                                         for f in fresh_files {
                                             rt.files.insert(f.id, f);
@@ -2847,6 +2925,14 @@ impl DownloadManager {
                             Ok(_) => {
                                 par2_repaired = true;
                                 par2_blocks_repaired += rep.needed_blocks;
+                                self.telemetry.push_log(
+                                    "INFO",
+                                    "par2",
+                                    format!(
+                                        "'{}': repaired {} block(s) in {:.1}s",
+                                        job_snap.name, rep.needed_blocks, repair_secs
+                                    ),
+                                );
                                 self.push_stage_log(
                                     rt,
                                     "repair",
@@ -2931,6 +3017,37 @@ impl DownloadManager {
                 {
                     for name in joined {
                         self.push_stage_log(rt, "join", format!("Joined split file -> {name}"), None);
+                    }
+                }
+            }
+
+            // Magic-byte archive/media fallback for PAR2-less obfuscated `-xpost` releases
+            if cfg.engine.deobfuscate_filenames {
+                let d = inc_dir.clone();
+                let jname = job_snap.name.clone();
+                if let Ok(revealed) = tokio::task::spawn_blocking(move || {
+                    postproc::reveal_obfuscated_archives_and_media(&d, &jname)
+                })
+                .await
+                {
+                    if !revealed.is_empty() {
+                        self.telemetry.push_log(
+                            "INFO",
+                            "unpack",
+                            format!(
+                                "'{}': identified {} obfuscated file(s) via magic bytes",
+                                job_snap.name,
+                                revealed.len()
+                            ),
+                        );
+                        for (old, new) in revealed {
+                            self.push_stage_log(
+                                rt,
+                                "deobfuscate",
+                                format!("Magic sniff {old} -> {new}"),
+                                None,
+                            );
+                        }
                     }
                 }
             }
@@ -3089,6 +3206,15 @@ impl DownloadManager {
             postproc::flatten_single_subdir(&inc_dir);
         }
         if cfg.engine.deobfuscate_filenames {
+            // Re-run magic-byte sniffing in case an archive extracted an extensionless media file
+            for (old, new) in postproc::reveal_obfuscated_archives_and_media(&inc_dir, &job_snap.name) {
+                self.push_stage_log(
+                    rt,
+                    "deobfuscate",
+                    format!("Magic sniff extracted {old} -> {new}"),
+                    None,
+                );
+            }
             for (old, new) in postproc::deobfuscate_final_media_files(&inc_dir, &job_snap.name) {
                 self.push_stage_log(
                     rt,
@@ -3097,6 +3223,14 @@ impl DownloadManager {
                     None,
                 );
             }
+        }
+
+        // Output eligibility guard: fail cleanly rather than handing empty/junk/unextracted folders
+        // to Sonarr/Radarr where they get stuck as "No files found are eligible for import".
+        if let Err(reason) =
+            postproc::validate_postproc_output(&inc_dir, &job_snap.category, job_snap.pp_option)
+        {
+            return PostProcOutcome::Failed(reason);
         }
 
         // Stage 4: Optional Media Sorter template rename/move OR standard category folder move
@@ -3319,27 +3453,39 @@ impl DownloadManager {
                 .map(|f| f.filename.clone())
                 .unwrap_or_else(|| current_name.to_string());
         };
-        let is_generic = current_name.starts_with("file_") && current_name.ends_with(".bin");
-        if !is_generic {
+        let clean = nzb::sanitize_filename(hn);
+        let is_generic =
+            nzb::is_generic_or_counter_filename(current_name) || !current_name.contains('.');
+        if !is_generic || clean.is_empty() || clean == current_name {
             return rt
                 .files
                 .get(&file_id)
                 .map(|f| f.filename.clone())
                 .unwrap_or_else(|| current_name.to_string());
         }
-        let clean = nzb::sanitize_filename(hn);
-        if clean.is_empty() || clean == current_name {
-            return current_name.to_string();
+        // Record valid header filename hint (with extension) so post-processing can also apply it
+        // after flush if an earlier parallel segment already opened the file under its original name.
+        if clean.contains('.') && !nzb::is_generic_or_counter_filename(&clean) {
+            rt.header_names.entry(file_id).or_insert_with(|| clean.clone());
         }
+        // Only perform immediate mid-download rename before any segments complete to avoid splitting writes
         let clash = rt
             .files
             .iter()
             .any(|e| *e.key() != file_id && e.value().filename.eq_ignore_ascii_case(&clean));
         if clash {
-            return current_name.to_string();
+            return rt
+                .files
+                .get(&file_id)
+                .map(|f| f.filename.clone())
+                .unwrap_or_else(|| current_name.to_string());
         }
         if let Some(mut f) = rt.files.get_mut(&file_id) {
-            if f.filename.starts_with("file_") && f.filename.ends_with(".bin") {
+            let can_upgrade = (nzb::is_generic_or_counter_filename(&f.filename)
+                || !f.filename.contains('.'))
+                && f.completed_segments == 0
+                && clean.contains('.');
+            if can_upgrade {
                 f.filename = clean.clone();
                 let (kind, blocks) = nzb::classify_filename(&clean);
                 f.kind = kind;

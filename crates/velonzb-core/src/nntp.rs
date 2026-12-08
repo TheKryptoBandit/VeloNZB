@@ -447,12 +447,18 @@ pub struct NntpPool {
 pub struct PooledConnection {
     conn: Option<NntpConnection>,
     idle: Arc<Mutex<VecDeque<NntpConnection>>>,
+    reused: bool,
     _permit: OwnedSemaphorePermit,
 }
 
 impl PooledConnection {
     pub fn conn_mut(&mut self) -> &mut NntpConnection {
         self.conn.as_mut().expect("connection present")
+    }
+
+    /// Returns `true` if this connection was popped from the idle pool rather than freshly dialed.
+    pub fn is_reused(&self) -> bool {
+        self.reused
     }
 
     /// Marks the connection as broken so it is discarded instead of returned to the idle pool.
@@ -478,7 +484,7 @@ impl Drop for PooledConnection {
 
 impl Default for NntpPool {
     fn default() -> Self {
-        Self::new(Duration::from_secs(90))
+        Self::new(Duration::from_secs(45))
     }
 }
 
@@ -522,10 +528,11 @@ impl NntpPool {
         let Ok(permit) = sem.try_acquire_owned() else {
             return Ok(None);
         };
-        let conn = self.pop_or_connect(cfg, &idle).await?;
+        let (conn, reused) = self.pop_or_connect(cfg, &idle).await?;
         Ok(Some(PooledConnection {
             conn: Some(conn),
             idle,
+            reused,
             _permit: permit,
         }))
     }
@@ -543,6 +550,7 @@ impl NntpPool {
                     return Some(PooledConnection {
                         conn: Some(conn),
                         idle,
+                        reused: true,
                         _permit: permit,
                     });
                 }
@@ -560,10 +568,11 @@ impl NntpPool {
             .acquire_owned()
             .await
             .map_err(|_| VeloError::ServerUnavailable(cfg.name.clone()))?;
-        let conn = self.pop_or_connect(cfg, &idle).await?;
+        let (conn, reused) = self.pop_or_connect(cfg, &idle).await?;
         Ok(PooledConnection {
             conn: Some(conn),
             idle,
+            reused,
             _permit: permit,
         })
     }
@@ -622,19 +631,21 @@ impl NntpPool {
         &self,
         cfg: &ServerConfig,
         idle: &Arc<Mutex<VecDeque<NntpConnection>>>,
-    ) -> Result<NntpConnection> {
+    ) -> Result<(NntpConnection, bool)> {
         let now = Instant::now();
         loop {
             let candidate = idle.lock().await.pop_back();
             match candidate {
-                Some(c) if now.duration_since(c.last_used) < self.idle_ttl => return Ok(c),
+                Some(c) if now.duration_since(c.last_used) < self.idle_ttl => {
+                    return Ok((c, true));
+                }
                 Some(stale) => {
                     tokio::spawn(async move { stale.quit().await });
                 }
                 None => break,
             }
         }
-        NntpConnection::connect(cfg).await
+        Ok((NntpConnection::connect(cfg).await?, false))
     }
 }
 
