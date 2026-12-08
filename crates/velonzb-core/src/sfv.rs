@@ -65,10 +65,12 @@ pub fn deobfuscate_from_sfv(dir: &Path) -> Vec<(String, String)> {
         let Ok(bytes) = std::fs::read(path) else {
             continue;
         };
-        if bytes.contains(&0) {
+        let end = bytes.iter().rposition(|&b| b != 0).map(|i| i + 1).unwrap_or(0);
+        let trimmed = &bytes[..end];
+        if trimmed.is_empty() || trimmed.contains(&0) {
             continue;
         }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
+        let Ok(text) = std::str::from_utf8(trimmed) else {
             continue;
         };
         let (parsed, total_data_lines) = parse_sfv_strict(text);

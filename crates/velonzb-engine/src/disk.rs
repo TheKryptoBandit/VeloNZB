@@ -11,6 +11,7 @@ use velonzb_core::error::Result;
 struct FileBuffer {
     path: PathBuf,
     expected_size: u64,
+    max_written_end: u64,
     preallocated: bool,
     bytes_buffered: usize,
     /// Ordered offset -> payload for automatic contiguous write coalescing
@@ -96,6 +97,7 @@ impl ArticleCacheWriter {
                 Arc::new(Mutex::new(FileBuffer {
                     path,
                     expected_size,
+                    max_written_end: 0,
                     preallocated: false,
                     bytes_buffered: 0,
                     chunks: BTreeMap::new(),
@@ -107,6 +109,10 @@ impl ArticleCacheWriter {
             let mut guard = entry.lock();
             if expected_size > guard.expected_size {
                 guard.expected_size = expected_size;
+            }
+            let end_off = offset.saturating_add(len as u64);
+            if end_off > guard.max_written_end {
+                guard.max_written_end = end_off;
             }
             if let Some(prev) = guard.chunks.insert(offset, data) {
                 guard.bytes_buffered = guard.bytes_buffered.saturating_sub(prev.len());
@@ -133,7 +139,31 @@ impl ArticleCacheWriter {
         let Some(buf_arc) = entry else {
             return Ok(());
         };
-        self.drain_buffer(&buf_arc).await
+        self.drain_buffer(&buf_arc).await?;
+        if remove_entry {
+            let (path, target_len) = {
+                let g = buf_arc.lock();
+                let t = if g.expected_size > 0 {
+                    g.expected_size.max(g.max_written_end)
+                } else {
+                    g.max_written_end
+                };
+                (g.path.clone(), t)
+            };
+            if target_len > 0 {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(meta) = std::fs::metadata(&path) {
+                        if meta.len() > target_len {
+                            if let Ok(f) = OpenOptions::new().write(true).open(&path) {
+                                let _ = f.set_len(target_len);
+                            }
+                        }
+                    }
+                })
+                .await;
+            }
+        }
+        Ok(())
     }
 
     /// Drops buffered data for a deleted/cancelled file without touching disk.
@@ -317,5 +347,16 @@ mod tests {
         writer.flush_file(1, true).await.unwrap();
         assert_eq!(writer.used_bytes(), 0);
         assert_eq!(std::fs::read(&target).unwrap(), b"HELLO_FASTWORLD");
+
+        // Verify zero-expected-size (e.g. UUencode/Base64 without header size) adds no trailing padding,
+        // and final flush truncates any stale pre-allocated oversized file back to exact decoded length.
+        let oversized = dir.path().join("exact.bin");
+        std::fs::write(&oversized, vec![0u8; 64]).unwrap();
+        writer
+            .write_segment(2, oversized.clone(), 0, 0, b"EXACT_DATA".to_vec())
+            .await
+            .unwrap();
+        writer.flush_file(2, true).await.unwrap();
+        assert_eq!(std::fs::read(&oversized).unwrap(), b"EXACT_DATA");
     }
 }

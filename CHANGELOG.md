@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed & Improved
+- **Exact decoded file sizing (critical pre-allocation fix)**
+  - Fixed `expected_size` pre-allocation in `manager.rs` / `disk.rs` to use the exact decoded yEnc `=ybegin size=` header instead of `.max(item.file_size)` (raw NZB `<segment bytes>` includes ~3% yEnc encoding overhead, which previously padded downloaded files with trailing `0x00` bytes and broke exact-length PAR2 signatures and SFV CRC32 checks). Added final flush truncation to exact decoded length as defense-in-depth.
 - **Obfuscated `-xpost` PAR2 & archive handling**
   - Skipped quoted numeric/counter tokens (`"1/14"`, `"14"`) in NZB subject filename extraction (`nzb.rs`).
   - Expanded yEnc/UUencode `=ybegin name=` header filename upgrade (both pre-write and safe post-flush) to handle extensionless/counter names (`1_14`, `14`, etc.), not just `file_*.bin`.

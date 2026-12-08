@@ -75,7 +75,6 @@ struct ActiveJobRuntime {
 struct PendingSegment {
     seg: SegmentRecord,
     filename: String,
-    file_size: u64,
     fallback_offset: u64,
     age_days: f32,
     tried_servers: HashSet<String>,
@@ -2184,7 +2183,6 @@ impl DownloadManager {
                 pq.push_back(PendingSegment {
                     seg,
                     filename: f.filename.clone(),
-                    file_size: f.total_bytes,
                     fallback_offset,
                     age_days: age,
                     tried_servers: HashSet::new(),
@@ -2264,7 +2262,10 @@ impl DownloadManager {
                             match decoded_res {
                                 Ok(Ok(decoded)) => {
                                     let dec_len = decoded.data.len() as u64;
-                                    let expected_size = decoded.file_size.unwrap_or(0).max(item.file_size);
+                                    // Use exact decoded header size (`=ybegin size=`) for pre-allocation.
+                                    // Never pre-allocate to raw NZB `<segment bytes>` (`item.file_size`), which includes
+                                    // ~3% yEnc (or ~33% Base64/UU) wire-encoding overhead and leaves trailing zero bytes!
+                                    let expected_size = decoded.file_size.unwrap_or(0);
 
                                     // Upgrade generic `file_0001.bin` names using decoded header filename when safe
                                     let resolved_name = self.resolve_header_filename(
@@ -2862,7 +2863,6 @@ impl DownloadManager {
                                                 pq.push_back(PendingSegment {
                                                     seg,
                                                     filename: f.filename.clone(),
-                                                    file_size: f.total_bytes,
                                                     fallback_offset: 0,
                                                     age_days: age,
                                                     tried_servers: HashSet::new(),
