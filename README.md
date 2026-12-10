@@ -6,8 +6,8 @@
 
 **A high-performance, SIMD-accelerated, deeply customizable Usenet NZB downloader written in Rust — with an embedded React Web UI and drop-in SABnzbd API compatibility.**
 
-[![CI](https://github.com/KryptoBandit/velonzb/actions/workflows/ci.yml/badge.svg)](https://github.com/KryptoBandit/velonzb/actions/workflows/ci.yml)
-[![Docker Release](https://github.com/KryptoBandit/velonzb/actions/workflows/docker.yml/badge.svg)](https://github.com/KryptoBandit/velonzb/actions/workflows/docker.yml)
+[![CI](https://github.com/TheKryptoBandit/VeloNZB/actions/workflows/ci.yml/badge.svg)](https://github.com/TheKryptoBandit/VeloNZB/actions/workflows/ci.yml)
+[![Docker Release](https://github.com/TheKryptoBandit/VeloNZB/actions/workflows/docker.yml/badge.svg)](https://github.com/TheKryptoBandit/VeloNZB/actions/workflows/docker.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22d3ee.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2021-818cf8.svg)](#local-development)
 [![Platforms](https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-38bdf8.svg)](#quick-start-docker)
@@ -69,7 +69,7 @@ VeloNZB is engineered as a fast, low-overhead drop-in replacement for SABnzbd (`
 ```yaml
 services:
   velonzb:
-    image: ghcr.io/kryptobandit/velonzb:latest
+    image: ghcr.io/thekryptobandit/velonzb:latest
     container_name: velonzb
     restart: unless-stopped
     ports:
@@ -95,8 +95,8 @@ services:
 ### Build Locally from Source
 
 ```bash
-git clone https://github.com/KryptoBandit/velonzb.git
-cd velonzb
+git clone https://github.com/TheKryptoBandit/VeloNZB.git
+cd VeloNZB
 docker compose up -d --build
 ```
 

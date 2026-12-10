@@ -5,32 +5,16 @@ All notable changes to **VeloNZB** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.0] - 2026-12-10
 
-### Fixed & Improved
-- **Exact decoded file sizing (critical pre-allocation fix)**
-  - Fixed `expected_size` pre-allocation in `manager.rs` / `disk.rs` to use the exact decoded yEnc `=ybegin size=` header instead of `.max(item.file_size)` (raw NZB `<segment bytes>` includes ~3% yEnc encoding overhead, which previously padded downloaded files with trailing `0x00` bytes and broke exact-length PAR2 signatures and SFV CRC32 checks). Added final flush truncation to exact decoded length as defense-in-depth.
-- **Obfuscated `-xpost` PAR2 & archive handling**
-  - Skipped quoted numeric/counter tokens (`"1/14"`, `"14"`) in NZB subject filename extraction (`nzb.rs`).
-  - Expanded yEnc/UUencode `=ybegin name=` header filename upgrade (both pre-write and safe post-flush) to handle extensionless/counter names (`1_14`, `14`, etc.), not just `file_*.bin`.
-  - Added magic-byte `PAR2\0PKT` detection and auto-renaming (`reveal_obfuscated_par2_files`) so extensionless PAR2 index & recovery files trigger full 16 KiB MD5 + IFSC slice-fallback deobfuscation and `par2` cleanup.
-  - Added extensionless **SFV CRC32 deobfuscation** (`sfv::deobfuscate_from_sfv`) using parallel hardware `crc32fast` + `rayon` to rename PAR2-less obfuscated RAR4/split volumes (`.rar`, `.r00`, `.r01`, ...) from embedded `.sfv` files.
-  - Guarded against promoting a small extensionless sample `.mkv` to the episode name or marking a job `Completed` when larger unextracted archive volumes remain.
-  - Passed sibling non-index files directly to `par2cmdline-turbo` repair so damaged obfuscated files can still be matched and recovered.
-  - Added magic-byte fallback sniffing for PAR2-less releases (single RAR/7z/ZIP, RAR5 multi-volume header part-number ordering, and extensionless MKV/MP4/AVI/FLAC/OGG/MPEG-TS) plus `.rar.001` split joining.
-- **Post-processing output eligibility guard**
-  - Automatically fails jobs (`pp_option >= 2`) instead of marking them `Completed` when output folders are empty, contain leftover unextracted archives (by extension or magic bytes), hold only unrecognized obfuscated files, or contain only metadata/non-media junk in media categories — letting Sonarr/Radarr immediately blocklist and grab the next candidate instead of piling up stuck imports.
-- **NNTP connection pool, history preservation & abort polish**
-  - Added `preserve_history_on_arr_delete` (default `true`): when Sonarr/Radarr calls SABnzbd `mode=history&name=delete`, VeloNZB deletes files if requested and hides the row from the SAB API while keeping the full record (`*arr archived`) in VeloNZB's History UI until manually purged or `history_retention_days` expires.
-  - Classified transient `500 server error` NNTP replies as retryable (`ServerUnavailable`) instead of protocol errors so occasional provider hiccups no longer downgrade pipelining to `1x` or trip circuit breakers.
-  - Hardened early-abort on obfuscated multi-file NZBs: aborts dead 0%-completed posts after 15 misses (~2s), while allowing up to 10% missing once articles are actively downloading so hidden PAR2 volumes can repair small gaps.
-  - Fixed failed downloads always recording `0.0s` by flushing active `download_start` elapsed time inside `finalize_failed_job`.
-  - Transparently retries batches when a reused idle TLS socket closes without `close_notify` (`UnexpectedEof` / `ConnectionReset` / `BrokenPipe`) instead of counting a failed article, and tightened default idle socket TTL to `45s`.
-  - Included the exact NNTP error reply in `auto_pipeline_fallback` warnings and mirrored Smart PAR2 Hold / repair milestones directly to `docker logs`.
+Initial release of **VeloNZB** — a high-performance, SIMD-accelerated Usenet NZB downloader written in Rust with an embedded React + TypeScript Web UI and drop-in SABnzbd API compatibility.
 
-## [0.1.0] - 2026-12-07
-
-Initial public release of **VeloNZB** — a high-performance, SIMD-accelerated Usenet NZB downloader written in Rust with an embedded React + TypeScript Web UI and drop-in SABnzbd API compatibility.
+### Hardening & Live-Soak Improvements Included in v0.1.0
+- **Exact decoded file sizing:** Pre-allocates output files to the exact decoded yEnc `=ybegin size=` header (with final-flush truncation) instead of raw NZB `<segment bytes>`, ensuring bit-exact PAR2 MD5/length matching and SFV CRC32 verification.
+- **Obfuscated `-xpost` PAR2, SFV & archive handling:** Skips quoted counter tokens (`"1/14"`, `"14"`), upgrades extensionless names via yEnc headers, detects extensionless `PAR2\0PKT` files by magic bytes, adds extensionless parallel hardware CRC32 **SFV deobfuscation**, passes sibling files to `par2cmdline-turbo` repair, adds RAR5 volume-header ordering + standalone media magic sniffing + `.rar.001` split joining, and guards against promoting a small sample `.mkv` over unextracted archives.
+- **Post-processing output eligibility guard:** Fails jobs (`pp_option >= 2`) cleanly instead of reporting `Completed` when output is empty, contains leftover unextracted archives, holds only obfuscated unknown blobs, or contains only metadata/non-media junk in media categories.
+- **Soft-archived full history (`preserve_history_on_arr_delete = true`):** When Sonarr/Radarr calls SABnzbd `mode=history&name=delete`, deletes files if requested and hides the row from the SAB API while keeping the full record (`*arr archived`) in VeloNZB's History tab.
+- **NNTP pool & abort polish:** Retries stale reused idle TLS sockets (`UnexpectedEof`/`ConnectionReset`/`BrokenPipe`, `45s` TTL) and transient `500 server error` replies without penalizing server health or downgrading pipelining; aborts dead 0%-complete posts after 15 misses while allowing up to 10% missing on actively downloading obfuscated multi-file posts; fixes failed-job `download_secs`; logs exact pipeline-fallback replies and PAR2 milestones to `docker logs`.
 
 ### Added
 - **Core Download Engine**
