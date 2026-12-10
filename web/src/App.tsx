@@ -554,7 +554,7 @@ export const App: React.FC = () => {
           <div className="font-bold tracking-tight text-sm flex items-center gap-1.5">
             VeloNZB
             <span className="text-[10px] font-mono opacity-55">
-              v{sysInfo?.version || '0.1.0'}
+              v{sysInfo?.version || '0.1.1'}
             </span>
           </div>
           <div className="text-[10px]" style={{ color: 'var(--velo-muted)' }}>
@@ -836,6 +836,7 @@ export const App: React.FC = () => {
           {page === 'history' && (
             <History
               categories={categories}
+              servers={servers}
               speedUnit={prefs.speedUnit}
               refreshSignal={historySignal}
               onToast={toast}

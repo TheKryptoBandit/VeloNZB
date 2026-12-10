@@ -165,21 +165,64 @@ export const Settings: React.FC<Props> = ({ onConfigSaved, onToast }) => {
                 }
               />
             </label>
-            <label className="flex flex-col gap-1">
-              <span style={{ color: 'var(--velo-muted)' }}>
-                RAM Article Write Cache: <strong>{cfg.engine.article_cache_mb} MiB</strong>
-              </span>
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span style={{ color: 'var(--velo-muted)' }}>RAM Article Write Cache (MiB)</span>
+                <span
+                  className="text-[11px] font-medium tabular-nums"
+                  style={{ color: 'var(--velo-accent)' }}
+                >
+                  {cfg.engine.article_cache_mb === 0
+                    ? 'Off'
+                    : cfg.engine.article_cache_mb >= 1024
+                      ? `${(cfg.engine.article_cache_mb / 1024).toFixed(cfg.engine.article_cache_mb % 1024 === 0 ? 0 : 1)} GiB`
+                      : `${cfg.engine.article_cache_mb} MiB`}
+                </span>
+              </div>
               <input
-                type="range"
+                type="number"
                 min={0}
-                max={2048}
-                step={32}
+                max={65536}
+                step={64}
+                className="velo-input"
                 value={cfg.engine.article_cache_mb}
-                onChange={(e) =>
-                  setCfg({ ...cfg, engine: { ...cfg.engine, article_cache_mb: Number(e.target.value) } })
-                }
+                onChange={(e) => {
+                  const val = Math.max(
+                    0,
+                    Math.min(65536, Math.floor(Number(e.target.value) || 0)),
+                  );
+                  setCfg({ ...cfg, engine: { ...cfg.engine, article_cache_mb: val } });
+                }}
               />
-            </label>
+              <div className="flex flex-wrap gap-1">
+                {(
+                  [
+                    [0, 'Off'],
+                    [256, '256M'],
+                    [1024, '1G'],
+                    [2048, '2G'],
+                    [4096, '4G'],
+                    [8192, '8G'],
+                    [16384, '16G'],
+                  ] as const
+                ).map(([mb, label]) => (
+                  <button
+                    key={mb}
+                    type="button"
+                    onClick={() =>
+                      setCfg({ ...cfg, engine: { ...cfg.engine, article_cache_mb: mb } })
+                    }
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                      cfg.engine.article_cache_mb === mb
+                        ? 'velo-btn-primary'
+                        : 'velo-elevated opacity-80 hover:opacity-100'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
             <label className="flex flex-col gap-1">
               <span style={{ color: 'var(--velo-muted)' }}>Default NNTP Pipeline Depth (1–16)</span>
               <input

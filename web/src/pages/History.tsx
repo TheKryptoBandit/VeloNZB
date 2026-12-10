@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   FolderOpen,
   RotateCcw,
@@ -11,35 +12,59 @@ import {
   Zap,
 } from 'lucide-react';
 import { api } from '../api/client';
-import type { CategoryConfig, HistoryRecord, UiPreferences } from '../api/types';
+import type { CategoryConfig, HistoryRecord, ServerRuntimeStats, UiPreferences } from '../api/types';
 import { formatBytes, formatDuration, formatRelativeTime, formatSpeed } from '../utils/format';
+
+const PAGE_SIZE = 50;
 
 interface Props {
   categories: CategoryConfig[];
+  servers: ServerRuntimeStats[];
   speedUnit: UiPreferences['speedUnit'];
   refreshSignal: number;
   onToast: (kind: 'success' | 'error' | 'info', msg: string) => void;
 }
 
-export const History: React.FC<Props> = ({ categories, speedUnit, refreshSignal, onToast }) => {
+export const History: React.FC<Props> = ({
+  categories,
+  servers,
+  speedUnit,
+  refreshSignal,
+  onToast,
+}) => {
   const [items, setItems] = useState<HistoryRecord[]>([]);
   const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(0);
   const [search, setSearch] = useState('');
+  const [appliedSearch, setAppliedSearch] = useState('');
   const [cat, setCat] = useState('');
   const [failedOnly, setFailedOnly] = useState(false);
   const [hideArchived, setHideArchived] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [retryPw, setRetryPw] = useState('');
 
-  const load = async () => {
+  const serverNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of servers) {
+      map.set(s.id, s.name || s.host || s.id);
+    }
+    return map;
+  }, [servers]);
+
+  const load = async (targetPage = page, targetSearch = appliedSearch) => {
     try {
       const res = await api.getHistory({
-        limit: 100,
+        start: targetPage * PAGE_SIZE,
+        limit: PAGE_SIZE,
         category: cat || undefined,
-        search: search.trim() || undefined,
+        search: targetSearch || undefined,
         failed_only: failedOnly,
         include_archived: !hideArchived,
       });
+      if (res.total > 0 && targetPage * PAGE_SIZE >= res.total) {
+        setPage(Math.max(0, Math.ceil(res.total / PAGE_SIZE) - 1));
+        return;
+      }
       setItems(res.items);
       setTotal(res.total);
     } catch (e) {
@@ -48,8 +73,12 @@ export const History: React.FC<Props> = ({ categories, speedUnit, refreshSignal,
   };
 
   useEffect(() => {
-    load();
-  }, [cat, failedOnly, hideArchived, refreshSignal]);
+    load(page, appliedSearch);
+  }, [cat, failedOnly, hideArchived, appliedSearch, page, refreshSignal]);
+
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const pageStart = total === 0 ? 0 : page * PAGE_SIZE + 1;
+  const pageEnd = Math.min(total, page * PAGE_SIZE + items.length);
 
   const purge = async (onlyFailed: boolean) => {
     if (!confirm(onlyFailed ? 'Purge all failed history items?' : 'Purge ALL history entries?')) {
@@ -93,7 +122,13 @@ export const History: React.FC<Props> = ({ categories, speedUnit, refreshSignal,
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            load();
+            const q = search.trim();
+            setPage(0);
+            if (q === appliedSearch) {
+              load(0, q);
+            } else {
+              setAppliedSearch(q);
+            }
           }}
           className="relative"
         >
@@ -106,13 +141,23 @@ export const History: React.FC<Props> = ({ categories, speedUnit, refreshSignal,
             placeholder="Search history..."
             className="velo-input !pl-8 !py-1.5 w-60"
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => {
+              const val = e.target.value;
+              setSearch(val);
+              if (val === '' && appliedSearch !== '') {
+                setPage(0);
+                setAppliedSearch('');
+              }
+            }}
           />
         </form>
         <select
           className="velo-input !py-1.5 text-xs"
           value={cat}
-          onChange={(e) => setCat(e.target.value)}
+          onChange={(e) => {
+            setPage(0);
+            setCat(e.target.value);
+          }}
         >
           <option value="">All Categories</option>
           {categories.map((c) => (
@@ -125,7 +170,10 @@ export const History: React.FC<Props> = ({ categories, speedUnit, refreshSignal,
           <input
             type="checkbox"
             checked={failedOnly}
-            onChange={(e) => setFailedOnly(e.target.checked)}
+            onChange={(e) => {
+              setPage(0);
+              setFailedOnly(e.target.checked);
+            }}
           />
           Failed only
         </label>
@@ -133,7 +181,10 @@ export const History: React.FC<Props> = ({ categories, speedUnit, refreshSignal,
           <input
             type="checkbox"
             checked={hideArchived}
-            onChange={(e) => setHideArchived(e.target.checked)}
+            onChange={(e) => {
+              setPage(0);
+              setHideArchived(e.target.checked);
+            }}
           />
           Hide *arr archived
         </label>
@@ -304,11 +355,18 @@ export const History: React.FC<Props> = ({ categories, speedUnit, refreshSignal,
                       <div className="space-y-1">
                         <div className="font-semibold">Server Share</div>
                         <div className="flex flex-wrap gap-2">
-                          {Object.entries(h.server_bytes).map(([sid, b]) => (
-                            <span key={sid} className="velo-elevated px-2.5 py-1 tabular-nums">
-                              {sid}: {formatBytes(b)} ({((b / srvTotal) * 100).toFixed(0)}%)
-                            </span>
-                          ))}
+                          {Object.entries(h.server_bytes).map(([sid, b]) => {
+                            const label = serverNameMap.get(sid) ?? sid;
+                            return (
+                              <span
+                                key={sid}
+                                className="velo-elevated px-2.5 py-1 tabular-nums"
+                                title={label !== sid ? `Server ID: ${sid}` : undefined}
+                              >
+                                {label}: {formatBytes(b)} ({((b / srvTotal) * 100).toFixed(0)}%)
+                              </span>
+                            );
+                          })}
                         </div>
                       </div>
                     )}
@@ -369,6 +427,35 @@ export const History: React.FC<Props> = ({ categories, speedUnit, refreshSignal,
               </div>
             );
           })}
+
+          {total > PAGE_SIZE && (
+            <div className="velo-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="tabular-nums" style={{ color: 'var(--velo-muted)' }}>
+                Showing {pageStart}–{pageEnd} of {total}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={page === 0}
+                  onClick={() => setPage((p) => Math.max(0, p - 1))}
+                  className="velo-btn !py-1 !px-2.5 !text-xs disabled:opacity-40"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" /> Previous
+                </button>
+                <span className="tabular-nums px-1" style={{ color: 'var(--velo-muted)' }}>
+                  Page {page + 1} / {totalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={page + 1 >= totalPages}
+                  onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+                  className="velo-btn !py-1 !px-2.5 !text-xs disabled:opacity-40"
+                >
+                  Next <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

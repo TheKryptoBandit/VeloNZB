@@ -220,8 +220,8 @@ impl ArticleCacheWriter {
         let telemetry = Arc::clone(&self.telemetry);
         tokio::task::spawn_blocking(move || -> Result<()> {
             let file = open_file(&path, expected_size, need_prealloc)?;
-            // Coalesce contiguous runs up to 8 MiB per write syscall
-            const MAX_RUN: usize = 8 * 1024 * 1024;
+            // Coalesce contiguous runs up to 32 MiB per write syscall (reduces HDD/9p syscall overhead)
+            const MAX_RUN: usize = 32 * 1024 * 1024;
             let mut run_start: Option<u64> = None;
             let mut run_buf: Vec<u8> = Vec::new();
             let mut written_total = 0u64;

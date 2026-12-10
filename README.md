@@ -35,7 +35,7 @@ VeloNZB is engineered as a fast, low-overhead drop-in replacement for SABnzbd (`
 | **Auth / SSO** | PBKDF2-HMAC-SHA256 login (`HttpOnly` signed cookies) + trusted reverse-proxy headers (`Remote-User` / `X-Auth-Request-User`) | Basic HTTP / form auth |
 | **Web UI** | Real-time WebSocket React 19 SPA, installable **PWA**, customizable themes/widgets, live password-prompt toast | Polling template UI |
 
-> **Honest status note (`v0.1.0`):** VeloNZB has been verified on real Usenet feeds and automated test suites, including graceful runtime SSE2 fallback and live NNTP auto-pipeline fallback. Running it side-by-side with SABnzbd first (see [Side-by-Side Testing](#side-by-side-testing-in-an-existing-stack)) is recommended before fully retiring a long-running setup.
+> **Honest status note (`v0.1.x`):** VeloNZB has been verified on real Usenet feeds and automated test suites, including graceful runtime SSE2 fallback and live NNTP auto-pipeline fallback. Running it side-by-side with SABnzbd first (see [Side-by-Side Testing](#side-by-side-testing-in-an-existing-stack)) is recommended before fully retiring a long-running setup.
 
 ---
 
@@ -44,7 +44,7 @@ VeloNZB is engineered as a fast, low-overhead drop-in replacement for SABnzbd (`
 ### Core High-Speed Engine
 - **SIMD yEnc + Hardware CRC32** — Runtime-detected `x86_64` AVX2 / SSE2 and `aarch64` NEON decoding with scalar fallback, plus automatic **UUencode** and **Base64** decoding fallbacks and a built-in benchmark (`--benchmark-yenc 64`).
 - **Pipelined NNTP with Auto-Fallback** — Batches `1–16` `BODY <msg-id>` commands per TLS connection; automatically downgrades to `1x` sequential `BODY` if a provider rejects pipelining.
-- **Coalesced RAM Write Cache & Positional I/O** — Out-of-order segments merge in a bounded `BTreeMap` cache (up to 8 MiB contiguous writes), pre-allocated on disk and written via positional `pwrite`/`seek_write`.
+- **Coalesced RAM Write Cache & Positional I/O** — Out-of-order segments merge in a bounded `BTreeMap` cache (up to 32 MiB contiguous writes), pre-allocated on disk and written via positional `pwrite`/`seek_write`.
 - **Smart Multi-Server Routing** — `smart_score`, `strict_priority`, and `round_robin` routing across primary and backup/fill pools with retention filtering, monthly quotas, EWMA latency scoring, `400`/`502`/`503` connection-limit backoff (while reusing healthy idle sockets), and exponential circuit breakers (`5s → 60s`) that defer queued jobs cleanly without falsely marking articles missing.
 - **Per-Job Bandwidth Caps & Fast Dead-Post Abort** — Throttle individual downloads alongside global caps, timed pause, idle connection spilling, optional pre-download `STAT` sampling, and early abort when missing bytes exceed available PAR2 recovery.
 
@@ -192,7 +192,7 @@ npm ci
 npm run build
 cd ..
 
-# 2. Run the full workspace test suite (38 unit + integration + E2E tests)
+# 2. Run the full workspace test suite (39 unit + integration + E2E tests)
 cargo test --workspace
 
 # 3. Run VeloNZB locally

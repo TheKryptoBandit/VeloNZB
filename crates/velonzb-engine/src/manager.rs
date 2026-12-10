@@ -330,6 +330,24 @@ impl DownloadManager {
                 if tick_count % 30 == 0 {
                     m1.pool.reap_idle().await;
                 }
+
+                // Periodically enforce `history_retention_days` once every 24h on long-running instances
+                if tick_count % 86_400 == 0 {
+                    let retention = m1.config.read().engine.history_retention_days;
+                    if retention > 0 {
+                        if let Ok(pruned) = m1.db.prune_old_history(retention) {
+                            if pruned > 0 {
+                                m1.telemetry.push_log(
+                                    "INFO",
+                                    "history",
+                                    format!(
+                                        "Pruned {pruned} history entry(ies) older than {retention} day(s)"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
             }
         });
 
@@ -2479,45 +2497,38 @@ impl DownloadManager {
             jg.missing_bytes = jg.missing_bytes.saturating_add(item.seg.bytes);
             jg.missing_segments = jg.missing_segments.saturating_add(1);
             let cfg = self.config.read();
-            // Compute total recovery PAR2 bytes in job
-            let par2_total: u64 = rt
-                .files
-                .iter()
-                .filter(|f| f.value().kind == FileKind::Par2Volume)
-                .map(|f| f.value().total_bytes)
-                .sum();
-            let has_known_par2 = rt
-                .files
-                .iter()
-                .any(|f| matches!(f.value().kind, FileKind::Par2Index | FileKind::Par2Volume));
-            let looks_obfuscated = !has_known_par2
-                && rt.files.len() >= 5
-                && rt.files.iter().any(|f| {
-                    f.value().kind == FileKind::Other
-                        || nzb::is_generic_or_counter_filename(&f.value().filename)
+            if cfg.engine.abort_on_unrepairable {
+                // Count explicit `.volXX+YY.par2` recovery volumes PLUS any `.par2` file >= 512 KiB
+                // (obfuscated NZBs often name multi-MB recovery files `<hash>.par2` without `.vol`).
+                let par2_recovery_bytes: u64 = rt
+                    .files
+                    .iter()
+                    .filter(|f| {
+                        f.value().kind == FileKind::Par2Volume
+                            || (f.value().kind == FileKind::Par2Index
+                                && f.value().total_bytes >= 512 * 1024)
+                    })
+                    .map(|f| f.value().total_bytes)
+                    .sum();
+                let has_explicit_par2 = rt.files.iter().any(|f| {
+                    f.value().kind == FileKind::Par2Volume
+                        || (f.value().kind == FileKind::Par2Index
+                            && f.value().total_bytes >= 512 * 1024)
                 });
-            let dead_from_start = jg.completed_segments == 0 && jg.missing_segments >= 15;
-            let allowed_missing = if par2_total == 0 && looks_obfuscated {
-                // Obfuscated multi-file posts often hide `.volXX+YY.par2` recovery blocks until
-                // magic-byte inspection; allow up to 10% missing once articles are actively downloading.
-                (jg.total_bytes / 10).clamp(4 * 1024 * 1024, 250 * 1024 * 1024)
-            } else {
-                par2_total.saturating_add(4 * 1024 * 1024)
-            };
-            if cfg.engine.abort_on_unrepairable && dead_from_start {
-                Some(format!(
-                    "Aborted early: all first {} segments missing on server ({:.1} MiB)",
+                let looks_obfuscated = !has_explicit_par2
+                    && rt.files.len() >= 5
+                    && rt.files.iter().any(|f| {
+                        f.value().kind == FileKind::Other
+                            || nzb::is_generic_or_counter_filename(&f.value().filename)
+                    });
+                evaluate_early_abort(
+                    jg.total_bytes,
+                    jg.completed_segments,
                     jg.missing_segments,
-                    jg.missing_bytes as f64 / (1024.0 * 1024.0)
-                ))
-            } else if cfg.engine.abort_on_unrepairable
-                && jg.missing_segments >= 10
-                && jg.missing_bytes > allowed_missing
-            {
-                Some(format!(
-                    "Aborted early: missing {:.1} MiB exceeds available PAR2 recovery blocks",
-                    jg.missing_bytes as f64 / (1024.0 * 1024.0)
-                ))
+                    jg.missing_bytes,
+                    par2_recovery_bytes,
+                    looks_obfuscated,
+                )
             } else {
                 None
             }
@@ -3731,6 +3742,58 @@ fn unique_dest_dir(base: &Path, name: &str) -> PathBuf {
     base.join(format!("{name}_{}", Utc::now().timestamp()))
 }
 
+fn evaluate_early_abort(
+    total_bytes: u64,
+    completed_segments: u32,
+    missing_segments: u32,
+    missing_bytes: u64,
+    par2_recovery_bytes: u64,
+    looks_obfuscated: bool,
+) -> Option<String> {
+    const MIN_MARGIN_BYTES: u64 = 4 * 1024 * 1024;
+    const MAX_OBFUSCATED_ALLOWANCE: u64 = 250 * 1024 * 1024;
+
+    if completed_segments == 0 && missing_segments >= 15 {
+        return Some(format!(
+            "Aborted early: all first {missing_segments} segments missing on server ({:.1} MiB)",
+            missing_bytes as f64 / (1024.0 * 1024.0)
+        ));
+    }
+
+    // For obfuscated posts using a synthetic recovery allowance (no explicit PAR2 sizes yet),
+    // abort early if a large share of fetched segments are missing (partial DMCA / takedown).
+    let attempted = completed_segments.saturating_add(missing_segments);
+    if par2_recovery_bytes == 0
+        && missing_segments >= 15
+        && missing_bytes > MIN_MARGIN_BYTES
+        && attempted > 0
+    {
+        let miss_ratio = missing_segments as f64 / attempted as f64;
+        if miss_ratio >= 0.40 {
+            return Some(format!(
+                "Aborted early: {:.0}% of fetched segments missing ({:.1} MiB; likely incomplete/DMCA)",
+                miss_ratio * 100.0,
+                missing_bytes as f64 / (1024.0 * 1024.0)
+            ));
+        }
+    }
+
+    let allowed_missing = if par2_recovery_bytes == 0 && looks_obfuscated {
+        (total_bytes / 10).clamp(MIN_MARGIN_BYTES, MAX_OBFUSCATED_ALLOWANCE)
+    } else {
+        par2_recovery_bytes.saturating_add(MIN_MARGIN_BYTES)
+    };
+
+    if missing_segments >= 10 && missing_bytes > allowed_missing {
+        return Some(format!(
+            "Aborted early: missing {:.1} MiB exceeds available PAR2 recovery blocks",
+            missing_bytes as f64 / (1024.0 * 1024.0)
+        ));
+    }
+
+    None
+}
+
 fn parse_content_disposition_filename(header: &str) -> Option<String> {
     for part in header.split(';') {
         let p = part.trim();
@@ -3742,4 +3805,32 @@ fn parse_content_disposition_filename(header: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::evaluate_early_abort;
+
+    #[test]
+    fn early_abort_handles_dmca_vs_healthy_obfuscated_and_large_par2() {
+        let gib = 1024 * 1024 * 1024u64;
+        let mib = 1024 * 1024u64;
+
+        // 1. 100%-dead post aborts fast at 15 misses even when obfuscated
+        assert!(evaluate_early_abort(2 * gib, 0, 15, 10 * mib, 0, true).is_some());
+
+        // 2. Partial DMCA obfuscated post (4 OK, 15 missing = 79% miss) aborts fast
+        let dmca = evaluate_early_abort(2 * gib, 4, 15, 10 * mib, 0, true).unwrap();
+        assert!(dmca.contains("DMCA"));
+
+        // 3. Healthy obfuscated post (500 OK, 10 missing = 2%, 6 MiB on 2.5 GiB) keeps going
+        assert!(evaluate_early_abort(2560 * mib, 500, 10, 6 * mib, 0, true).is_none());
+
+        // 4. Multi-MB `.par2` recovery bytes cover 50 MiB missing without aborting, fail at 60 MiB
+        assert!(evaluate_early_abort(2 * gib, 2000, 70, 50 * mib, 50 * mib, false).is_none());
+        assert!(evaluate_early_abort(2 * gib, 2000, 85, 60 * mib, 50 * mib, false).is_some());
+
+        // 5. Explicit PAR2 (50 MiB) is NOT falsely aborted by an early burst of missing segments (10 OK, 15 missing = 10 MiB)
+        assert!(evaluate_early_abort(2 * gib, 10, 15, 10 * mib, 50 * mib, false).is_none());
+    }
 }

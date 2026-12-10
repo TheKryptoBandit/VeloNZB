@@ -5,6 +5,19 @@ All notable changes to **VeloNZB** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-10
+
+### Changed
+- **Native multi-arch Docker CI:** Switched `.github/workflows/docker.yml` from QEMU emulation to native `ubuntu-latest` (`linux/amd64`) and `ubuntu-24.04-arm` (`linux/arm64`) parallel builds with a manifest-merge job, cutting multi-arch GHCR publish time from ~65 minutes to ~5 minutes.
+- **High-RAM write-cache tuning:** Increased coalesced contiguous disk write spans from `8 MiB` to `32 MiB` (`disk.rs`) and replaced the `2048 MiB`-capped slider in **Settings → Engine** with a numeric input (up to `64 GiB`) plus quick-preset chips (`Off`, `256M`, `1G`, `2G`, `4G`, `8G`, `16G`).
+- **History pagination:** Added paginated navigation (`50` records per page with range indicator and Previous/Next controls) in **History** so full `*arr`-archived histories can be browsed past the previous 100-item cap.
+
+### Fixed
+- **Obfuscated `.par2` recovery counting & DMCA fast-abort:** Counts oversized `Par2Index` files (`>= 512 KiB`, common in obfuscated posts where recovery volumes omit `.volXX+YY`) toward available PAR2 recovery bytes, and adds a high missing-ratio guard (`>= 40%` missing across `>= 15` misses and `> 4 MiB`) so heavily DMCA'd obfuscated posts still abort quickly without falsely tripping on healthy releases.
+- **Friendly server names in History → Server Share:** Resolves server UUIDs to their configured display names (with ID tooltip and fallback for removed servers).
+- **Periodic history retention pruning:** Runs `prune_old_history(history_retention_days)` every 24 hours in the background tick loop instead of only once at startup, preventing unbounded SQLite growth on long-running containers.
+- **Live SABnzbd sorter flags:** `mode=get_config` now reports live enabled status for `enable_tv_sorting`, `enable_movie_sorting`, and `enable_date_sorting` from configured Media Sorters instead of hardcoded `false`.
+
 ## [0.1.0] - 2026-12-10
 
 Initial release of **VeloNZB** — a high-performance, SIMD-accelerated Usenet NZB downloader written in Rust with an embedded React + TypeScript Web UI and drop-in SABnzbd API compatibility.
