@@ -162,6 +162,7 @@ export const api = {
     category?: string;
     search?: string;
     failed_only?: boolean;
+    include_archived?: boolean;
   }) => {
     const q = new URLSearchParams();
     if (params.start) q.set('start', String(params.start));
@@ -169,6 +170,7 @@ export const api = {
     if (params.category) q.set('category', params.category);
     if (params.search) q.set('search', params.search);
     if (params.failed_only) q.set('failed_only', 'true');
+    if (params.include_archived === false) q.set('include_archived', 'false');
     return req<{ items: HistoryRecord[]; total: number }>(`/history?${q.toString()}`);
   },
   deleteHistory: (id: string, deleteFiles = false) =>

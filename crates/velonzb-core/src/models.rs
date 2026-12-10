@@ -264,6 +264,8 @@ pub struct HistoryRecord {
     pub created_at: DateTime<Utc>,
     pub completed_at: DateTime<Utc>,
     pub nzb_backup_path: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1045,12 +1045,12 @@ fn handle_history_mode(
         match sub.as_str() {
             "delete" => {
                 if val.eq_ignore_ascii_case("all") {
-                    let _ = mgr.purge_history(false);
+                    let _ = mgr.purge_history_from_sab(false);
                 } else if val.eq_ignore_ascii_case("failed") {
-                    let _ = mgr.purge_history(true);
+                    let _ = mgr.purge_history_from_sab(true);
                 } else {
                     for id in val.split(',').filter(|s| !s.is_empty()) {
-                        let _ = mgr.delete_history(id, del_files);
+                        let _ = mgr.delete_history_from_sab(id, del_files);
                     }
                 }
                 return ok(json!({ "status": true }));
@@ -1089,7 +1089,7 @@ fn handle_history_mode(
         .map(|s| s.split(',').collect());
 
     let (mut items, mut total_count) = mgr
-        .list_history(start, limit, cat, search, failed_only)
+        .list_history(start, limit, cat, search, failed_only, false)
         .unwrap_or_default();
     if let Some(ref ids) = nzo_filter {
         items.retain(|h| ids.contains(&h.nzo_id.as_str()) || ids.contains(&h.id.as_str()));

@@ -126,6 +126,7 @@ export interface HistoryRecord {
   created_at: string;
   completed_at: string;
   nzb_backup_path: string | null;
+  archived?: boolean;
 }
 
 export interface ServerConfig {
@@ -472,6 +473,7 @@ export interface AppConfig {
     pause_on_low_disk_mb: number;
     routing_strategy: 'smart_score' | 'strict_priority' | 'round_robin';
     history_retention_days: number;
+    preserve_history_on_arr_delete: boolean;
     duplicate_detection: boolean;
     cleanup_extensions: string[];
     unwanted_extensions: string[];

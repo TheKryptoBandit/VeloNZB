@@ -20,7 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added magic-byte fallback sniffing for PAR2-less releases (single RAR/7z/ZIP, RAR5 multi-volume header part-number ordering, and extensionless MKV/MP4/AVI/FLAC/OGG/MPEG-TS) plus `.rar.001` split joining.
 - **Post-processing output eligibility guard**
   - Automatically fails jobs (`pp_option >= 2`) instead of marking them `Completed` when output folders are empty, contain leftover unextracted archives (by extension or magic bytes), hold only unrecognized obfuscated files, or contain only metadata/non-media junk in media categories — letting Sonarr/Radarr immediately blocklist and grab the next candidate instead of piling up stuck imports.
-- **NNTP connection pool & logging polish**
+- **NNTP connection pool, history preservation & abort polish**
+  - Added `preserve_history_on_arr_delete` (default `true`): when Sonarr/Radarr calls SABnzbd `mode=history&name=delete`, VeloNZB deletes files if requested and hides the row from the SAB API while keeping the full record (`*arr archived`) in VeloNZB's History UI until manually purged or `history_retention_days` expires.
+  - Classified transient `500 server error` NNTP replies as retryable (`ServerUnavailable`) instead of protocol errors so occasional provider hiccups no longer downgrade pipelining to `1x` or trip circuit breakers.
+  - Hardened early-abort on obfuscated multi-file NZBs: aborts dead 0%-completed posts after 15 misses (~2s), while allowing up to 10% missing once articles are actively downloading so hidden PAR2 volumes can repair small gaps.
+  - Fixed failed downloads always recording `0.0s` by flushing active `download_start` elapsed time inside `finalize_failed_job`.
   - Transparently retries batches when a reused idle TLS socket closes without `close_notify` (`UnexpectedEof` / `ConnectionReset` / `BrokenPipe`) instead of counting a failed article, and tightened default idle socket TTL to `45s`.
   - Included the exact NNTP error reply in `auto_pipeline_fallback` warnings and mirrored Smart PAR2 Hold / repair milestones directly to `docker logs`.
 

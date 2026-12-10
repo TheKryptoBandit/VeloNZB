@@ -79,6 +79,8 @@ pause_on_low_disk_mb = 2048
 # smart_score | strict_priority | round_robin
 routing_strategy = "smart_score"
 history_retention_days = 90
+# Keep history rows in VeloNZB UI (as archived) when *arr apps call SABnzbd mode=history&name=delete
+preserve_history_on_arr_delete = true
 duplicate_detection = true
 cleanup_extensions = [".par2", ".sfv", ".srr", ".srs", ".nzb"]
 unwanted_extensions = ["exe", "bat", "cmd", "scr", "vbs"]

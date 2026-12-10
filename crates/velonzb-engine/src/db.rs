@@ -153,7 +153,8 @@ impl Database {
                 duplicate_key TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 completed_at TEXT NOT NULL,
-                nzb_backup_path TEXT
+                nzb_backup_path TEXT,
+                archived INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_history_completed ON history(completed_at DESC);
             CREATE INDEX IF NOT EXISTS idx_history_dup ON history(duplicate_key);
@@ -187,6 +188,7 @@ impl Database {
             "ALTER TABLE server_usage ADD COLUMN articles_failed INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE server_usage ADD COLUMN latency_sum_ms REAL NOT NULL DEFAULT 0",
             "ALTER TABLE server_usage ADD COLUMN latency_samples INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE history ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
         ] {
             let _ = conn.execute(ddl, []);
         }
@@ -215,7 +217,7 @@ impl Database {
         }
         let hist: i64 = conn
             .query_row(
-                "SELECT COUNT(1) FROM history WHERE duplicate_key = ?1 AND status = 'completed'",
+                "SELECT COUNT(1) FROM history WHERE duplicate_key = ?1 AND status = 'completed' AND archived = 0",
                 params![dup_key],
                 |r| r.get(0),
             )
@@ -735,10 +737,10 @@ impl Database {
                 download_secs, avg_speed_bps, verify_secs, repair_secs, unpack_secs, script_secs,
                 direct_unpacked, par2_repaired, par2_blocks_missing, par2_blocks_repaired,
                 final_path, script, script_exit_code, script_log, error_message,
-                server_bytes_json, stage_log_json, duplicate_key, created_at, completed_at, nzb_backup_path
+                server_bytes_json, stage_log_json, duplicate_key, created_at, completed_at, nzb_backup_path, archived
             ) VALUES (
                 ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-                ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31
+                ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32
             )",
             params![
                 rec.id,
@@ -772,6 +774,7 @@ impl Database {
                 rec.created_at.to_rfc3339(),
                 rec.completed_at.to_rfc3339(),
                 rec.nzb_backup_path,
+                rec.archived as i32,
             ],
         )
         .map_err(|e| VeloError::Database(e.to_string()))?;
@@ -785,6 +788,7 @@ impl Database {
         category: Option<&str>,
         search: Option<&str>,
         failed_only: bool,
+        include_archived: bool,
     ) -> Result<(Vec<HistoryRecord>, usize)> {
         let conn = self.conn.lock();
         let mut stmt = conn
@@ -794,7 +798,7 @@ impl Database {
                         download_secs, avg_speed_bps, verify_secs, repair_secs, unpack_secs, script_secs,
                         direct_unpacked, par2_repaired, par2_blocks_missing, par2_blocks_repaired,
                         final_path, script, script_exit_code, script_log, error_message,
-                        server_bytes_json, stage_log_json, created_at, completed_at, nzb_backup_path
+                        server_bytes_json, stage_log_json, created_at, completed_at, nzb_backup_path, archived
                  FROM history ORDER BY completed_at DESC",
             )
             .map_err(|e| VeloError::Database(e.to_string()))?;
@@ -807,6 +811,9 @@ impl Database {
 
         for r in rows {
             let item = r.map_err(|e| VeloError::Database(e.to_string()))?;
+            if !include_archived && item.archived {
+                continue;
+            }
             if failed_only && item.status != JobStatus::Failed {
                 continue;
             }
@@ -839,13 +846,37 @@ impl Database {
                     download_secs, avg_speed_bps, verify_secs, repair_secs, unpack_secs, script_secs,
                     direct_unpacked, par2_repaired, par2_blocks_missing, par2_blocks_repaired,
                     final_path, script, script_exit_code, script_log, error_message,
-                    server_bytes_json, stage_log_json, created_at, completed_at, nzb_backup_path
+                    server_bytes_json, stage_log_json, created_at, completed_at, nzb_backup_path, archived
              FROM history WHERE id = ?1 OR nzo_id = ?1",
             params![id_or_nzo],
             map_history_row,
         )
         .optional()
         .map_err(|e| VeloError::Database(e.to_string()))
+    }
+
+    pub fn archive_history(&self, id_or_nzo: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE history SET archived = 1 WHERE id = ?1 OR nzo_id = ?1",
+            params![id_or_nzo],
+        )
+        .map_err(|e| VeloError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn archive_all_history(&self, failed_only: bool) -> Result<usize> {
+        let conn = self.conn.lock();
+        let n = if failed_only {
+            conn.execute(
+                "UPDATE history SET archived = 1 WHERE status = 'failed' AND archived = 0",
+                [],
+            )
+        } else {
+            conn.execute("UPDATE history SET archived = 1 WHERE archived = 0", [])
+        }
+        .map_err(|e| VeloError::Database(e.to_string()))?;
+        Ok(n)
     }
 
     pub fn delete_history(&self, id_or_nzo: &str) -> Result<()> {
@@ -1190,5 +1221,63 @@ fn map_history_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryRecord> {
         created_at: parse_dt(created_s),
         completed_at: parse_dt(completed_s),
         nzb_backup_path: r.get(29)?,
+        archived: r.get::<_, i32>(30).unwrap_or(0) != 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archives_history_for_sab_while_preserving_in_ui() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.db")).unwrap();
+        let now = Utc::now();
+        let rec = HistoryRecord {
+            id: "h1".into(),
+            nzo_id: "VELONZB_nzo_1".into(),
+            name: "Show.S01E01".into(),
+            nzb_filename: "Show.S01E01.nzb".into(),
+            category: "tv".into(),
+            tags: vec![],
+            status: JobStatus::Completed,
+            total_bytes: 1000,
+            downloaded_bytes: 1000,
+            missing_bytes: 0,
+            download_secs: 5.0,
+            avg_speed_bps: 200,
+            verify_secs: 0.1,
+            repair_secs: 0.0,
+            unpack_secs: 0.5,
+            script_secs: 0.0,
+            direct_unpacked: false,
+            par2_repaired: false,
+            par2_blocks_missing: 0,
+            par2_blocks_repaired: 0,
+            final_path: None,
+            script: None,
+            script_exit_code: None,
+            script_log: None,
+            error_message: None,
+            server_bytes: HashMap::new(),
+            stage_log: vec![],
+            created_at: now,
+            completed_at: now,
+            nzb_backup_path: None,
+            archived: false,
+        };
+        db.insert_history(&rec, "dup-key-1").unwrap();
+        assert!(db.is_duplicate("dup-key-1").unwrap());
+        assert_eq!(db.list_history(0, 10, None, None, false, false).unwrap().1, 1);
+
+        // Simulate Sonarr calling mode=history&name=delete -> soft-archive
+        db.archive_history("VELONZB_nzo_1").unwrap();
+        assert_eq!(db.list_history(0, 10, None, None, false, false).unwrap().1, 0);
+        let (ui_items, ui_total) = db.list_history(0, 10, None, None, false, true).unwrap();
+        assert_eq!(ui_total, 1);
+        assert!(ui_items[0].archived);
+        // Archived items must not block a future re-download if user grabs it again
+        assert!(!db.is_duplicate("dup-key-1").unwrap());
+    }
 }

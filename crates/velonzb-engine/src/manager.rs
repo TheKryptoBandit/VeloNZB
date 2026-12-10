@@ -574,7 +574,7 @@ impl DownloadManager {
     }
 
     pub async fn retry_all_failed(&self) -> usize {
-        let Ok((failed, _)) = self.db.list_history(0, 500, None, None, true) else {
+        let Ok((failed, _)) = self.db.list_history(0, 500, None, None, true, false) else {
             return 0;
         };
         let mut count = 0usize;
@@ -1172,9 +1172,10 @@ impl DownloadManager {
         category: Option<&str>,
         search: Option<&str>,
         failed_only: bool,
+        include_archived: bool,
     ) -> Result<(Vec<HistoryRecord>, usize)> {
         self.db
-            .list_history(start, limit, category, search, failed_only)
+            .list_history(start, limit, category, search, failed_only, include_archived)
     }
 
     pub fn get_history(&self, id_or_nzo: &str) -> Result<Option<HistoryRecord>> {
@@ -1192,8 +1193,34 @@ impl DownloadManager {
         self.db.delete_history(id_or_nzo)
     }
 
+    /// Handles SABnzbd-API history deletion (`mode=history&name=delete` from Sonarr/Radarr).
+    /// When `preserve_history_on_arr_delete` is enabled, files are still cleaned if requested
+    /// and the entry is soft-archived (hidden from SAB API, preserved in VeloNZB's History tab).
+    pub fn delete_history_from_sab(&self, id_or_nzo: &str, delete_files: bool) -> Result<()> {
+        if delete_files {
+            if let Ok(Some(rec)) = self.db.get_history(id_or_nzo) {
+                if let Some(ref p) = rec.final_path {
+                    let _ = std::fs::remove_dir_all(p);
+                }
+            }
+        }
+        if self.config.read().engine.preserve_history_on_arr_delete {
+            self.db.archive_history(id_or_nzo)
+        } else {
+            self.db.delete_history(id_or_nzo)
+        }
+    }
+
     pub fn purge_history(&self, failed_only: bool) -> Result<usize> {
         self.db.purge_history(failed_only)
+    }
+
+    pub fn purge_history_from_sab(&self, failed_only: bool) -> Result<usize> {
+        if self.config.read().engine.preserve_history_on_arr_delete {
+            self.db.archive_all_history(failed_only)
+        } else {
+            self.db.purge_history(failed_only)
+        }
     }
 
     pub async fn retry_history(&self, id_or_nzo: &str, password: Option<String>) -> Result<JobRecord> {
@@ -2447,7 +2474,7 @@ impl DownloadManager {
         rt.pending_db_segments
             .lock()
             .push((item.seg.id, SegmentState::Missing));
-        let should_abort = {
+        let abort_reason = {
             let mut jg = rt.job.lock();
             jg.missing_bytes = jg.missing_bytes.saturating_add(item.seg.bytes);
             jg.missing_segments = jg.missing_segments.saturating_add(1);
@@ -2459,25 +2486,56 @@ impl DownloadManager {
                 .filter(|f| f.value().kind == FileKind::Par2Volume)
                 .map(|f| f.value().total_bytes)
                 .sum();
-            cfg.engine.abort_on_unrepairable
+            let has_known_par2 = rt
+                .files
+                .iter()
+                .any(|f| matches!(f.value().kind, FileKind::Par2Index | FileKind::Par2Volume));
+            let looks_obfuscated = !has_known_par2
+                && rt.files.len() >= 5
+                && rt.files.iter().any(|f| {
+                    f.value().kind == FileKind::Other
+                        || nzb::is_generic_or_counter_filename(&f.value().filename)
+                });
+            let dead_from_start = jg.completed_segments == 0 && jg.missing_segments >= 15;
+            let allowed_missing = if par2_total == 0 && looks_obfuscated {
+                // Obfuscated multi-file posts often hide `.volXX+YY.par2` recovery blocks until
+                // magic-byte inspection; allow up to 10% missing once articles are actively downloading.
+                (jg.total_bytes / 10).clamp(4 * 1024 * 1024, 250 * 1024 * 1024)
+            } else {
+                par2_total.saturating_add(4 * 1024 * 1024)
+            };
+            if cfg.engine.abort_on_unrepairable && dead_from_start {
+                Some(format!(
+                    "Aborted early: all first {} segments missing on server ({:.1} MiB)",
+                    jg.missing_segments,
+                    jg.missing_bytes as f64 / (1024.0 * 1024.0)
+                ))
+            } else if cfg.engine.abort_on_unrepairable
                 && jg.missing_segments >= 10
-                && jg.missing_bytes > par2_total.saturating_add(4 * 1024 * 1024)
+                && jg.missing_bytes > allowed_missing
+            {
+                Some(format!(
+                    "Aborted early: missing {:.1} MiB exceeds available PAR2 recovery blocks",
+                    jg.missing_bytes as f64 / (1024.0 * 1024.0)
+                ))
+            } else {
+                None
+            }
         };
 
         self.advance_file_completion(rt, item.seg.file_id, 0, true, false)
             .await;
 
-        if should_abort && !rt.cancelled.swap(true, Ordering::SeqCst) {
-            let job_snap = {
-                let mut jg = rt.job.lock();
-                jg.status = JobStatus::Failed;
-                jg.error_message = Some(format!(
-                    "Aborted early: missing {:.1} MiB exceeds available PAR2 recovery blocks",
-                    jg.missing_bytes as f64 / (1024.0 * 1024.0)
-                ));
-                jg.clone()
-            };
-            self.finalize_failed_job(&job_snap, rt).await;
+        if let Some(reason) = abort_reason {
+            if !rt.cancelled.swap(true, Ordering::SeqCst) {
+                let job_snap = {
+                    let mut jg = rt.job.lock();
+                    jg.status = JobStatus::Failed;
+                    jg.error_message = Some(reason);
+                    jg.clone()
+                };
+                self.finalize_failed_job(&job_snap, rt).await;
+            }
         }
     }
 
@@ -3396,6 +3454,7 @@ impl DownloadManager {
             nzb_backup_path: backup_path
                 .exists()
                 .then(|| backup_path.to_string_lossy().into_owned()),
+            archived: false,
         })
     }
 
@@ -3403,6 +3462,9 @@ impl DownloadManager {
         self.direct_unpack.remove_job(&job.id);
         for f in rt.files.iter() {
             self.disk.discard_file(*f.key());
+        }
+        if let Some(started) = rt.download_start.lock().take() {
+            *rt.download_elapsed_secs.lock() += started.elapsed().as_secs_f64();
         }
         let cfg = self.config.read().clone();
         let dl_secs = (*rt.download_elapsed_secs.lock()).max(0.01);
@@ -3440,6 +3502,7 @@ impl DownloadManager {
             nzb_backup_path: backup_path
                 .exists()
                 .then(|| backup_path.to_string_lossy().into_owned()),
+            archived: false,
         };
         let _ = self.db.insert_history(&rec, &job.duplicate_key);
         let _ = self.db.delete_job(&job.id);

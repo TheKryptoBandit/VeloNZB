@@ -284,9 +284,9 @@ impl NntpConnection {
                 430 | 423 | 420 => {
                     results.push(BodyResult::Missing);
                 }
-                400 | 502 | 503 => {
+                _ if is_transient_body_error(code, &msg) => {
                     return Err(VeloError::ServerUnavailable(format!(
-                        "NNTP transient/limit response: {code} {msg}"
+                        "NNTP transient/server error: {code} {msg}"
                     )));
                 }
                 480 => {
@@ -315,7 +315,7 @@ impl NntpConnection {
         match code {
             223 => Ok(true),
             430 | 423 | 420 => Ok(false),
-            400 | 502 | 503 => Err(VeloError::ServerUnavailable(format!(
+            _ if is_transient_body_error(code, &msg) => Err(VeloError::ServerUnavailable(format!(
                 "NNTP transient STAT response: {code} {msg}"
             ))),
             _ => Err(VeloError::NntpProtocol(format!("unexpected STAT: {code} {msg}"))),
@@ -649,6 +649,24 @@ impl NntpPool {
     }
 }
 
+fn is_transient_body_error(code: u16, msg: &str) -> bool {
+    if matches!(code, 400 | 502 | 503 | 504) {
+        return true;
+    }
+    if code == 500 {
+        let lower = msg.to_ascii_lowercase();
+        let is_syntax_or_unknown = lower.contains("unknown")
+            || lower.contains("not recognized")
+            || lower.contains("unrecognized")
+            || lower.contains("syntax")
+            || lower.contains("unsupported")
+            || lower.contains("not implemented")
+            || lower.contains("what");
+        return !is_syntax_or_unknown;
+    }
+    false
+}
+
 fn is_transient_limit_reply(code: u16, msg: &str) -> bool {
     if matches!(code, 400 | 503) {
         return true;
@@ -689,6 +707,13 @@ mod tests {
         assert!(!is_transient_limit_reply(502, "Authentication failed"));
         assert!(!is_transient_limit_reply(502, "Access denied"));
         assert!(!is_transient_limit_reply(481, "Invalid username or password"));
+
+        assert!(is_transient_body_error(500, "server error"));
+        assert!(is_transient_body_error(500, "Internal error, try again"));
+        assert!(is_transient_body_error(503, "Service unavailable"));
+        assert!(!is_transient_body_error(500, "Command not recognized"));
+        assert!(!is_transient_body_error(500, "Unknown command"));
+        assert!(!is_transient_body_error(501, "Syntax error"));
     }
 
     #[tokio::test]

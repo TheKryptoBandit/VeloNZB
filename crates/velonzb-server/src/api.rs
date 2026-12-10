@@ -787,6 +787,7 @@ struct HistoryQuery {
     category: Option<String>,
     search: Option<String>,
     failed_only: Option<bool>,
+    include_archived: Option<bool>,
 }
 
 async fn history_list(
@@ -799,6 +800,7 @@ async fn history_list(
         q.category.as_deref(),
         q.search.as_deref(),
         q.failed_only.unwrap_or(false),
+        q.include_archived.unwrap_or(true),
     ) {
         Ok((items, total)) => (StatusCode::OK, Json(json!({ "items": items, "total": total }))),
         Err(e) => err_resp(e),

@@ -27,6 +27,7 @@ export const History: React.FC<Props> = ({ categories, speedUnit, refreshSignal,
   const [search, setSearch] = useState('');
   const [cat, setCat] = useState('');
   const [failedOnly, setFailedOnly] = useState(false);
+  const [hideArchived, setHideArchived] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [retryPw, setRetryPw] = useState('');
 
@@ -37,6 +38,7 @@ export const History: React.FC<Props> = ({ categories, speedUnit, refreshSignal,
         category: cat || undefined,
         search: search.trim() || undefined,
         failed_only: failedOnly,
+        include_archived: !hideArchived,
       });
       setItems(res.items);
       setTotal(res.total);
@@ -47,7 +49,7 @@ export const History: React.FC<Props> = ({ categories, speedUnit, refreshSignal,
 
   useEffect(() => {
     load();
-  }, [cat, failedOnly, refreshSignal]);
+  }, [cat, failedOnly, hideArchived, refreshSignal]);
 
   const purge = async (onlyFailed: boolean) => {
     if (!confirm(onlyFailed ? 'Purge all failed history items?' : 'Purge ALL history entries?')) {
@@ -127,6 +129,14 @@ export const History: React.FC<Props> = ({ categories, speedUnit, refreshSignal,
           />
           Failed only
         </label>
+        <label className="flex items-center gap-1.5 text-xs cursor-pointer">
+          <input
+            type="checkbox"
+            checked={hideArchived}
+            onChange={(e) => setHideArchived(e.target.checked)}
+          />
+          Hide *arr archived
+        </label>
       </div>
 
       {items.length === 0 ? (
@@ -169,6 +179,15 @@ export const History: React.FC<Props> = ({ categories, speedUnit, refreshSignal,
                       <span className="velo-badge !text-[10px]" style={{ backgroundColor: 'var(--velo-elevated)' }}>
                         {h.category}
                       </span>
+                      {h.archived && (
+                        <span
+                          className="velo-badge !text-[10px] opacity-80"
+                          style={{ backgroundColor: 'var(--velo-elevated)' }}
+                          title="Removed from SABnzbd API by Sonarr/Radarr; preserved in VeloNZB history"
+                        >
+                          *arr archived
+                        </span>
+                      )}
                       <span className="tabular-nums">{formatBytes(h.total_bytes)}</span>
                       <span className="tabular-nums">
                         avg {formatSpeed(h.avg_speed_bps, speedUnit)}

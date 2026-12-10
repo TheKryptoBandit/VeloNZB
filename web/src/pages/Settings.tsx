@@ -366,6 +366,7 @@ export const Settings: React.FC<Props> = ({ onConfigSaved, onToast }) => {
               ['deobfuscate_filenames', 'Deobfuscate via PAR2 MD5 + media heuristics'],
               ['remove_sample_files', 'Remove sample videos after unpack'],
               ['duplicate_detection', 'Reject duplicate NZBs'],
+              ['preserve_history_on_arr_delete', 'Keep full history when *arr apps remove items'],
               ['create_job_folder', 'Create subfolder per completed job'],
             ] as const).map(([key, label]) => (
               <label key={key} className="flex items-center gap-2 cursor-pointer">

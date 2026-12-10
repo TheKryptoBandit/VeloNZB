@@ -294,6 +294,7 @@ pub struct EngineConfig {
     pub pause_on_low_disk_mb: u64,
     pub routing_strategy: RoutingStrategy,
     pub history_retention_days: u32,
+    pub preserve_history_on_arr_delete: bool,
     pub duplicate_detection: bool,
     pub cleanup_extensions: Vec<String>,
     pub unwanted_extensions: Vec<String>,
@@ -339,6 +340,7 @@ impl Default for EngineConfig {
             pause_on_low_disk_mb: 2048,
             routing_strategy: RoutingStrategy::SmartScore,
             history_retention_days: 90,
+            preserve_history_on_arr_delete: true,
             duplicate_detection: true,
             cleanup_extensions: vec![
                 ".par2".into(),
