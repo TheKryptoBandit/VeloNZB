@@ -618,7 +618,7 @@ export const App: React.FC = () => {
               {effectiveTitle}
             </span>
             <span className="text-[10px] font-mono opacity-55 shrink-0">
-              v{sysInfo?.version || '0.1.2'}
+              v{sysInfo?.version || '0.1.3'}
             </span>
             <button
               type="button"
