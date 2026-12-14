@@ -155,7 +155,7 @@ fn asset_response(path: &str, bytes: Vec<u8>) -> Response {
     let cache = if path.starts_with("assets/") {
         "public, max-age=31536000, immutable"
     } else {
-        "no-cache"
+        "no-store, no-cache, must-revalidate"
     };
 
     let mut resp = Response::new(Body::from(bytes));

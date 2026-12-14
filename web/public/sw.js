@@ -1,9 +1,9 @@
-const CACHE_NAME = 'velonzb-shell-v1';
+const CACHE_NAME = 'velonzb-shell-v2';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(['/', '/manifest.webmanifest', '/icon.svg']).catch(() => {})),
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(['/manifest.webmanifest', '/icon.svg']).catch(() => {})),
   );
 });
 
@@ -27,15 +27,16 @@ self.addEventListener('fetch', (event) => {
   ) {
     return;
   }
+  const isNav = event.request.mode === 'navigate' || url.pathname === '/' || url.pathname === '/index.html';
   event.respondWith(
-    fetch(event.request)
+    fetch(isNav ? new Request(event.request, { cache: 'no-store' }) : event.request)
       .then((resp) => {
-        if (resp.ok && url.pathname.startsWith('/assets/')) {
+        if (resp.ok && (url.pathname.startsWith('/assets/') || isNav)) {
           const clone = resp.clone();
-          caches.open(CACHE_NAME).then((c) => c.put(event.request, clone));
+          caches.open(CACHE_NAME).then((c) => c.put(isNav ? '/' : event.request, clone));
         }
         return resp;
       })
-      .catch(() => caches.match(event.request).then((m) => m || caches.match('/'))),
+      .catch(() => caches.match(isNav ? '/' : event.request).then((m) => m || caches.match('/'))),
   );
 });

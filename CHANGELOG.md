@@ -5,6 +5,12 @@ All notable changes to **VeloNZB** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-14
+
+### Fixed
+- **Rename Browser Tab modal input reset:** Fixed an unstable `onClose` dependency in `RenameTabModal` that re-ran the modal initialization effect on every 1-second WebSocket telemetry tick, clearing typed input and re-selecting text while editing.
+- **Automatic Web UI reload & cache busting after container upgrades:** Open browser tabs now check `/api/v1/system/info` upon WebSocket reconnect and automatically reload when the backend version changes; updated the PWA Service Worker (`velonzb-shell-v2`) and server `Cache-Control` headers (`no-store, no-cache, must-revalidate` for `index.html`, `sw.js`, and `manifest.webmanifest`) so Portainer/Docker updates don't serve stale cached UI versions.
+
 ## [0.1.3] - 2026-12-14
 
 ### Changed

@@ -115,7 +115,10 @@ export const App: React.FC = () => {
   const saveUiTimer = useRef<number | null>(null);
   const pendingUiSaveRef = useRef(false);
   const lastLocalUiSaveRef = useRef(0);
+  const loadedVersionRef = useRef<string | null>(null);
+  const wsConnectedOnceRef = useRef(false);
   const chordRef = useRef<{ key: string; at: number } | null>(null);
+  const closeRename = useCallback(() => setRenameOpen(false), []);
 
   const toast = useCallback((kind: ToastItem['kind'], message: string) => {
     const id = toastSeq.current++;
@@ -137,7 +140,12 @@ export const App: React.FC = () => {
     const flush = () => {
       lastLocalUiSaveRef.current = Date.now();
       pendingUiSaveRef.current = false;
-      api.saveUi(next).catch(() => {});
+      api
+        .saveUi(next)
+        .catch(() => {})
+        .finally(() => {
+          lastLocalUiSaveRef.current = Date.now();
+        });
     };
     if (immediate) {
       flush();
@@ -182,6 +190,9 @@ export const App: React.FC = () => {
       ]);
       setAuthNeeded(false);
       setSysInfo(info);
+      if (!loadedVersionRef.current && info.version) {
+        loadedVersionRef.current = info.version;
+      }
       setTelemetryHistory(th);
       if (th.length > 0) setTelemetry(th[th.length - 1]);
       setQueue(q.jobs);
@@ -258,6 +269,29 @@ export const App: React.FC = () => {
       ws.onopen = () => {
         setWsConnected(true);
         retryMs = 800;
+        if (wsConnectedOnceRef.current) {
+          api
+            .systemInfo()
+            .then((info) => {
+              if (
+                loadedVersionRef.current &&
+                info.version &&
+                info.version !== loadedVersionRef.current
+              ) {
+                const key = 'velonzb_auto_reloaded_ver';
+                if (sessionStorage.getItem(key) !== info.version) {
+                  sessionStorage.setItem(key, info.version);
+                  window.location.reload();
+                  return;
+                }
+              }
+              setSysInfo(info);
+              hydrate();
+            })
+            .catch(() => {});
+        } else {
+          wsConnectedOnceRef.current = true;
+        }
       };
 
       ws.onmessage = (ev) => {
@@ -374,7 +408,7 @@ export const App: React.FC = () => {
       if (timer) window.clearTimeout(timer);
       ws?.close();
     };
-  }, [authNeeded, refreshMeta]);
+  }, [authNeeded, hydrate, refreshMeta]);
 
   // Dynamic browser tab title with live throughput & custom instance name
   useEffect(() => {
@@ -618,7 +652,7 @@ export const App: React.FC = () => {
               {effectiveTitle}
             </span>
             <span className="text-[10px] font-mono opacity-55 shrink-0">
-              v{sysInfo?.version || '0.1.3'}
+              v{sysInfo?.version || '0.1.4'}
             </span>
             <button
               type="button"
@@ -995,7 +1029,7 @@ export const App: React.FC = () => {
         speedBps={speedBps}
         paused={paused}
         queueLength={queue.length}
-        onClose={() => setRenameOpen(false)}
+        onClose={closeRename}
         onSave={(nextTitle, nextShowSpeed) => {
           updatePrefs({ ...prefs, tabTitle: nextTitle, showSpeedInTitle: nextShowSpeed }, true);
           toast(

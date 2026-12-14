@@ -34,24 +34,31 @@ export const RenameTabModal: React.FC<Props> = ({
   const [draft, setDraft] = useState(tabTitle);
   const [showSpeed, setShowSpeed] = useState(showSpeedInTitle);
   const inputRef = useRef<HTMLInputElement>(null);
+  const prevOpenRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
-    if (!open) return;
+    const justOpened = open && !prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!justOpened) return;
     setDraft(tabTitle);
     setShowSpeed(showSpeedInTitle);
     const id = window.setTimeout(() => {
       inputRef.current?.focus();
       inputRef.current?.select();
     }, 10);
+    return () => window.clearTimeout(id);
+  }, [open, tabTitle, showSpeedInTitle]);
+
+  useEffect(() => {
+    if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
     window.addEventListener('keydown', onKey);
-    return () => {
-      window.clearTimeout(id);
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [open, tabTitle, showSpeedInTitle, onClose]);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open]);
 
   if (!open) return null;
 
