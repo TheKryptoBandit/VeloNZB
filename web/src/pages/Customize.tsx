@@ -11,7 +11,15 @@ import {
   Upload,
 } from 'lucide-react';
 import type { UiPreferences } from '../api/types';
-import { DEFAULT_UI_PREFS, mergeUiPrefs, THEME_PRESETS } from '../store/theme';
+import {
+  DEFAULT_TAB_TITLE,
+  DEFAULT_UI_PREFS,
+  formatDocumentTitle,
+  MAX_TAB_TITLE_LEN,
+  mergeUiPrefs,
+  resolveTabTitle,
+  THEME_PRESETS,
+} from '../store/theme';
 
 interface Props {
   prefs: UiPreferences;
@@ -60,7 +68,8 @@ export const Customize: React.FC<Props> = ({ prefs, onChange, onToast }) => {
         <div className="flex items-center gap-2">
           <button
             onClick={() => {
-              const json = JSON.stringify(prefs, null, 2);
+              const { tabTitle: _omit, ...themeOnly } = prefs;
+              const json = JSON.stringify(themeOnly, null, 2);
               navigator.clipboard?.writeText(json);
               onToast('success', 'Copied theme & layout JSON to clipboard');
             }}
@@ -73,7 +82,7 @@ export const Customize: React.FC<Props> = ({ prefs, onChange, onToast }) => {
           </button>
           <button
             onClick={() => {
-              onChange(DEFAULT_UI_PREFS);
+              onChange({ ...DEFAULT_UI_PREFS, tabTitle: prefs.tabTitle });
               onToast('info', 'Reset theme & layout to defaults');
             }}
             className="velo-btn !text-xs"
@@ -101,7 +110,12 @@ export const Customize: React.FC<Props> = ({ prefs, onChange, onToast }) => {
               onClick={() => {
                 try {
                   const parsed = JSON.parse(importText);
-                  onChange(mergeUiPrefs(parsed));
+                  onChange(
+                    mergeUiPrefs({
+                      ...parsed,
+                      tabTitle: typeof parsed.tabTitle === 'string' ? parsed.tabTitle : prefs.tabTitle,
+                    }),
+                  );
                   setShowImport(false);
                   setImportText('');
                   onToast('success', 'Imported custom theme & layout');
@@ -282,6 +296,47 @@ export const Customize: React.FC<Props> = ({ prefs, onChange, onToast }) => {
                 <option value="Mbps">Mbps (Network bits)</option>
               </select>
             </label>
+            <label className="flex flex-col gap-1">
+              <div className="flex items-center justify-between gap-2">
+                <span style={{ color: 'var(--velo-muted)' }}>Browser Tab Title</span>
+                {prefs.tabTitle.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => patch({ tabTitle: '' })}
+                    className="text-[10px] hover:underline cursor-pointer"
+                    style={{ color: 'var(--velo-accent)' }}
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
+              <input
+                type="text"
+                maxLength={MAX_TAB_TITLE_LEN}
+                placeholder={DEFAULT_TAB_TITLE}
+                className="velo-input"
+                value={prefs.tabTitle}
+                onChange={(e) => patch({ tabTitle: e.target.value })}
+              />
+            </label>
+          </div>
+
+          <div
+            className="velo-elevated px-2.5 py-1.5 flex items-center gap-2 text-[11px]"
+            style={{ color: 'var(--velo-muted)' }}
+          >
+            <span className="shrink-0">Tab preview:</span>
+            <img src="/icon-192.png" alt="" className="h-3.5 w-3.5 rounded-sm shrink-0" />
+            <span className="truncate font-medium" style={{ color: 'var(--velo-text)' }}>
+              {formatDocumentTitle({
+                tabTitle: prefs.tabTitle,
+                showSpeedInTitle: prefs.showSpeedInTitle,
+                speedUnit: prefs.speedUnit,
+                speedBps: 84_200_000,
+                paused: false,
+                queueLength: 0,
+              })}
+            </span>
           </div>
 
           <div className="flex flex-wrap gap-5 pt-1">
@@ -330,7 +385,7 @@ export const Customize: React.FC<Props> = ({ prefs, onChange, onToast }) => {
               <button
                 type="button"
                 onClick={() =>
-                  new Notification('VeloNZB', {
+                  new Notification(resolveTabTitle(prefs.tabTitle), {
                     body: 'Desktop alerts are active for completed, failed, and passworded downloads.',
                     icon: '/icon.svg',
                   })

@@ -11,6 +11,7 @@ import {
   LogOut,
   Palette,
   Pause,
+  Pencil,
   Play,
   Plus,
   Server,
@@ -37,6 +38,7 @@ import { AddNzbModal } from './components/AddNzbModal';
 import { CommandPalette } from './components/CommandPalette';
 import { LogDrawer } from './components/LogDrawer';
 import { PasswordPromptHost, type PasswordPromptItem } from './components/PasswordPromptHost';
+import { RenameTabModal } from './components/RenameTabModal';
 import { ToastHost, type ToastItem } from './components/ToastHost';
 import { Automation } from './pages/Automation';
 import { Customize } from './pages/Customize';
@@ -48,8 +50,12 @@ import { Servers } from './pages/Servers';
 import { Settings } from './pages/Settings';
 import {
   applyUiPrefsToDom,
+  DEFAULT_TAB_TITLE,
+  formatDocumentTitle,
   loadLocalUiPrefs,
   mergeUiPrefs,
+  resolveTabTitle,
+  sanitizeTabTitle,
   saveLocalUiPrefs,
   THEME_PRESETS,
 } from './store/theme';
@@ -83,6 +89,8 @@ export const App: React.FC = () => {
   const [passwordPrompts, setPasswordPrompts] = useState<PasswordPromptItem[]>([]);
   const desktopNotifRef = useRef(prefs.desktopNotifications);
   desktopNotifRef.current = prefs.desktopNotifications;
+  const tabTitleRef = useRef(prefs.tabTitle);
+  tabTitleRef.current = prefs.tabTitle;
 
   const [wsConnected, setWsConnected] = useState(false);
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
@@ -100,10 +108,13 @@ export const App: React.FC = () => {
   const [droppedFiles, setDroppedFiles] = useState<File[]>([]);
   const [globalDrag, setGlobalDrag] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [renameOpen, setRenameOpen] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeq = useRef(1);
   const saveUiTimer = useRef<number | null>(null);
+  const pendingUiSaveRef = useRef(false);
+  const lastLocalUiSaveRef = useRef(0);
   const chordRef = useRef<{ key: string; at: number } | null>(null);
 
   const toast = useCallback((kind: ToastItem['kind'], message: string) => {
@@ -114,14 +125,26 @@ export const App: React.FC = () => {
     }, 4200);
   }, []);
 
-  const updatePrefs = useCallback((next: UiPreferences) => {
+  const updatePrefs = useCallback((next: UiPreferences, immediate = false) => {
     setPrefs(next);
+    setAuthStatus((prev) => (prev ? { ...prev, tab_title: sanitizeTabTitle(next.tabTitle) } : prev));
     applyUiPrefsToDom(next);
     saveLocalUiPrefs(next);
-    if (saveUiTimer.current) window.clearTimeout(saveUiTimer.current);
-    saveUiTimer.current = window.setTimeout(() => {
+    if (saveUiTimer.current) {
+      window.clearTimeout(saveUiTimer.current);
+      saveUiTimer.current = null;
+    }
+    const flush = () => {
+      lastLocalUiSaveRef.current = Date.now();
+      pendingUiSaveRef.current = false;
       api.saveUi(next).catch(() => {});
-    }, 350);
+    };
+    if (immediate) {
+      flush();
+    } else {
+      pendingUiSaveRef.current = true;
+      saveUiTimer.current = window.setTimeout(flush, 350);
+    }
   }, []);
 
   const applyPreset = useCallback(
@@ -182,14 +205,23 @@ export const App: React.FC = () => {
 
   const refreshMeta = useCallback(async () => {
     try {
-      const [cats, sc, info] = await Promise.all([
+      const shouldSyncUi =
+        !pendingUiSaveRef.current && Date.now() - lastLocalUiSaveRef.current > 1500;
+      const [cats, sc, info, remoteUi] = await Promise.all([
         api.getCategories(),
         api.systemScripts(),
         api.systemInfo(),
+        shouldSyncUi ? api.getUi().catch(() => null) : Promise.resolve(null),
       ]);
       setCategories(cats);
       setScripts(sc);
       setSysInfo(info);
+      if (remoteUi && Object.keys(remoteUi).length > 0 && !pendingUiSaveRef.current) {
+        const merged = mergeUiPrefs(remoteUi);
+        setPrefs(merged);
+        applyUiPrefsToDom(merged);
+        saveLocalUiPrefs(merged);
+      }
     } catch {
       // ignore transient errors
     }
@@ -269,8 +301,11 @@ export const App: React.FC = () => {
                 Notification.permission === 'granted' &&
                 document.hidden
               ) {
+                const customLabel = sanitizeTabTitle(tabTitleRef.current);
+                const baseNotifTitle =
+                  rec.status === 'completed' ? 'Download Completed' : 'Download Failed';
                 new Notification(
-                  rec.status === 'completed' ? 'Download Completed' : 'Download Failed',
+                  customLabel ? `${customLabel} — ${baseNotifTitle}` : baseNotifTitle,
                   {
                     body:
                       rec.status === 'completed'
@@ -292,10 +327,16 @@ export const App: React.FC = () => {
                 'Notification' in window &&
                 Notification.permission === 'granted'
               ) {
-                new Notification('Archive Password Required', {
-                  body: `${item.job_name} (${item.format}) needs a password to extract.`,
-                  icon: '/icon.svg',
-                });
+                const customLabel = sanitizeTabTitle(tabTitleRef.current);
+                new Notification(
+                  customLabel
+                    ? `${customLabel} — Archive Password Required`
+                    : 'Archive Password Required',
+                  {
+                    body: `${item.job_name} (${item.format}) needs a password to extract.`,
+                    icon: '/icon.svg',
+                  },
+                );
               }
               break;
             }
@@ -335,21 +376,30 @@ export const App: React.FC = () => {
     };
   }, [authNeeded, refreshMeta]);
 
-  // Dynamic browser tab title with live throughput
+  // Dynamic browser tab title with live throughput & custom instance name
   useEffect(() => {
-    if (!prefs.showSpeedInTitle) {
-      document.title = 'VeloNZB';
+    if (authNeeded) {
+      document.title = resolveTabTitle(authStatus?.tab_title ?? prefs.tabTitle);
       return;
     }
-    const spd = telemetry?.speed_bps ?? 0;
-    if (telemetry?.paused) {
-      document.title = 'Paused — VeloNZB';
-    } else if (spd > 0) {
-      document.title = `${formatSpeed(spd, prefs.speedUnit)} — VeloNZB`;
-    } else {
-      document.title = queue.length > 0 ? `(${queue.length}) VeloNZB` : 'VeloNZB';
-    }
-  }, [prefs.showSpeedInTitle, prefs.speedUnit, telemetry?.speed_bps, telemetry?.paused, queue.length]);
+    document.title = formatDocumentTitle({
+      tabTitle: prefs.tabTitle,
+      showSpeedInTitle: prefs.showSpeedInTitle,
+      speedUnit: prefs.speedUnit,
+      speedBps: telemetry?.speed_bps ?? 0,
+      paused: Boolean(telemetry?.paused),
+      queueLength: queue.length,
+    });
+  }, [
+    authNeeded,
+    authStatus?.tab_title,
+    prefs.tabTitle,
+    prefs.showSpeedInTitle,
+    prefs.speedUnit,
+    telemetry?.speed_bps,
+    telemetry?.paused,
+    queue.length,
+  ]);
 
   // Global keyboard shortcuts & Ctrl+K command palette
   useEffect(() => {
@@ -443,6 +493,7 @@ export const App: React.FC = () => {
 
   if (authNeeded) {
     const hasPw = authStatus?.password_login_enabled ?? false;
+    const loginTitle = resolveTabTitle(authStatus?.tab_title ?? prefs.tabTitle);
     const submitLogin = async (e: React.FormEvent) => {
       e.preventDefault();
       setLoginError('');
@@ -465,11 +516,11 @@ export const App: React.FC = () => {
           <div className="flex items-center gap-2.5">
             <img
               src="/icon-192.png"
-              alt="VeloNZB"
+              alt={loginTitle}
               className="h-10 w-10 rounded-xl shrink-0 shadow-lg ring-1 ring-white/15"
             />
-            <div>
-              <h1 className="font-bold text-lg">Sign in to VeloNZB</h1>
+            <div className="min-w-0">
+              <h1 className="font-bold text-lg truncate">Sign in to {loginTitle}</h1>
               <p className="text-xs" style={{ color: 'var(--velo-muted)' }}>
                 {hasPw ? 'Account password or API key' : 'Enter your API key from config.toml'}
               </p>
@@ -541,24 +592,47 @@ export const App: React.FC = () => {
   const speedBps = telemetry?.speed_bps ?? 0;
   const isTopNav = prefs.sidebarStyle === 'top';
   const isRail = prefs.sidebarStyle === 'rail';
+  const customTabTitle = sanitizeTabTitle(prefs.tabTitle);
+  const effectiveTitle = resolveTabTitle(prefs.tabTitle);
 
   const brand = (
-    <div className="flex items-center gap-2.5 px-1">
-      <img
-        src="/icon-192.png"
-        alt="VeloNZB"
-        className="h-8 w-8 rounded-lg shrink-0 shadow ring-1 ring-white/15"
-      />
+    <div className="group flex items-center gap-2.5 px-1 min-w-0 max-w-[220px]">
+      <button
+        type="button"
+        onClick={() => setRenameOpen(true)}
+        title={`${effectiveTitle} — Click to rename tab`}
+        aria-label="Rename browser tab"
+        className="shrink-0 rounded-lg focus:outline-none focus:ring-2 cursor-pointer"
+        style={{ outlineColor: 'var(--velo-accent)' }}
+      >
+        <img
+          src="/icon-192.png"
+          alt={effectiveTitle}
+          className="h-8 w-8 rounded-lg shadow ring-1 ring-white/15"
+        />
+      </button>
       {(!isRail || isTopNav) && (
-        <div className="leading-tight">
-          <div className="font-bold tracking-tight text-sm flex items-center gap-1.5">
-            VeloNZB
-            <span className="text-[10px] font-mono opacity-55">
-              v{sysInfo?.version || '0.1.1'}
+        <div className="leading-tight min-w-0 flex-1">
+          <div className="font-bold tracking-tight text-sm flex items-center gap-1.5 min-w-0">
+            <span className="truncate" title={effectiveTitle}>
+              {effectiveTitle}
             </span>
+            <span className="text-[10px] font-mono opacity-55 shrink-0">
+              v{sysInfo?.version || '0.1.2'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setRenameOpen(true)}
+              title="Rename browser tab / instance"
+              aria-label="Rename browser tab"
+              className="opacity-0 group-hover:opacity-70 hover:!opacity-100 focus:opacity-100 transition-opacity p-0.5 rounded shrink-0 cursor-pointer"
+              style={{ color: 'var(--velo-muted)' }}
+            >
+              <Pencil className="h-3 w-3" />
+            </button>
           </div>
-          <div className="text-[10px]" style={{ color: 'var(--velo-muted)' }}>
-            SIMD Usenet Engine
+          <div className="text-[10px] truncate" style={{ color: 'var(--velo-muted)' }}>
+            {customTabTitle ? `${DEFAULT_TAB_TITLE} · SIMD Usenet Engine` : 'SIMD Usenet Engine'}
           </div>
         </div>
       )}
@@ -899,6 +973,7 @@ export const App: React.FC = () => {
         onOpenAdd={() => setAddOpen(true)}
         onTogglePause={() => (paused ? api.resumeAll() : api.pauseAll())}
         onToggleLogs={() => setLogsOpen((v) => !v)}
+        onRenameTab={() => setRenameOpen(true)}
         onSetSpeed={(kbps) =>
           api
             .setSpeedLimit({ kbps })
@@ -910,6 +985,26 @@ export const App: React.FC = () => {
             )
         }
         onApplyPreset={applyPreset}
+      />
+
+      <RenameTabModal
+        open={renameOpen}
+        tabTitle={prefs.tabTitle}
+        showSpeedInTitle={prefs.showSpeedInTitle}
+        speedUnit={prefs.speedUnit}
+        speedBps={speedBps}
+        paused={paused}
+        queueLength={queue.length}
+        onClose={() => setRenameOpen(false)}
+        onSave={(nextTitle, nextShowSpeed) => {
+          updatePrefs({ ...prefs, tabTitle: nextTitle, showSpeedInTitle: nextShowSpeed }, true);
+          toast(
+            'success',
+            nextTitle
+              ? `Renamed browser tab to "${nextTitle}"`
+              : `Reset browser tab title to ${DEFAULT_TAB_TITLE}`,
+          );
+        }}
       />
 
       <LogDrawer

@@ -141,6 +141,7 @@ async fn auth_status(
         "password_login_enabled": !cfg.http.auth_password_hash.trim().is_empty(),
         "username_hint": cfg.http.auth_username,
         "proxy_auth_enabled": !cfg.http.trusted_proxy_header.trim().is_empty(),
+        "tab_title": cfg.custom_tab_title().unwrap_or_default(),
     }))
 }
 
@@ -313,6 +314,7 @@ async fn system_info(State(mgr): State<Arc<DownloadManager>>) -> impl IntoRespon
     let (day, week, month, total) = mgr.history_totals();
     Json(json!({
         "name": "VeloNZB",
+        "tab_title": cfg.custom_tab_title().unwrap_or_default(),
         "version": env!("CARGO_PKG_VERSION"),
         "sab_compat_version": cfg.http.sab_compat_version,
         "uptime_secs": mgr.uptime_secs(),
@@ -1336,8 +1338,22 @@ async fn ui_get(State(mgr): State<Arc<DownloadManager>>) -> impl IntoResponse {
 
 async fn ui_put(
     State(mgr): State<Arc<DownloadManager>>,
-    Json(ui): Json<Value>,
+    Json(mut ui): Json<Value>,
 ) -> impl IntoResponse {
+    if let Some(obj) = ui.as_object_mut() {
+        if let Some(raw) = obj
+            .get("tabTitle")
+            .or_else(|| obj.get("tab_title"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+        {
+            obj.insert(
+                "tabTitle".to_string(),
+                Value::String(velonzb_core::config::sanitize_tab_title(&raw)),
+            );
+            obj.remove("tab_title");
+        }
+    }
     match mgr.update_config(|c| {
         c.ui = ui;
         Ok(())

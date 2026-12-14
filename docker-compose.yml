@@ -16,6 +16,8 @@ services:
       - VELONZB_LOG=info
       # Set true for JSON logs (Loki / Vector / Grafana)
       - VELONZB_LOG_JSON=false
+      # Optional custom browser tab title to tell multiple running instances apart
+      # - VELONZB_TAB_TITLE=VeloNZB 4K
     volumes:
       - ./docker-data/config:/config
       # Put /incomplete on a fast NVMe/SSD volume for best Direct-Unpack & PAR2 speed

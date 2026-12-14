@@ -155,3 +155,7 @@ order = 4
 # timeout_secs = 30
 # enabled = true
 # quota_gb_monthly = 0
+
+# Optional UI overrides (editable live in Customize Studio -> Browser Tab Title)
+# [ui]
+# tabTitle = "VeloNZB 4K"

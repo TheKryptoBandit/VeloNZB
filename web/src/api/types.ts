@@ -527,6 +527,7 @@ export interface UiPreferences {
   chartStyle: 'area' | 'line' | 'bars';
   sidebarStyle: 'expanded' | 'rail' | 'top';
   fontFamily: 'inter' | 'system' | 'mono';
+  tabTitle: string;
   showSpeedInTitle: boolean;
   desktopNotifications: boolean;
   speedUnit: 'MB/s' | 'MiB/s' | 'Mbps';
@@ -542,6 +543,7 @@ export interface AuthStatus {
   password_login_enabled: boolean;
   username_hint: string;
   proxy_auth_enabled: boolean;
+  tab_title?: string;
 }
 
 export type SorterKind = 'tv' | 'movie' | 'date' | 'generic';
@@ -665,6 +667,7 @@ export interface SabImportReport {
 
 export interface SystemInfo {
   name: string;
+  tab_title?: string;
   version: string;
   sab_compat_version: string;
   uptime_secs: number;

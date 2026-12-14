@@ -5,6 +5,12 @@ All notable changes to **VeloNZB** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-14
+
+### Added
+- **Per-instance custom browser tab titles:** Rename any running VeloNZB instance's browser tab to tell multiple instances apart — via **Customize Studio → Browser Tab Title** (with live tab preview), the sidebar/header brand quick-rename dialog, **`Ctrl+K` → Rename Browser Tab / Instance**, `config.toml` (`[ui].tabTitle`), or `--tab-title` / `VELONZB_TAB_TITLE`.
+- **Server-side HTML, PWA manifest & multi-tab sync:** Persists the sanitized tab title per instance, injects it into served `index.html` (`<title>`, `apple-mobile-web-app-title`) and `/manifest.webmanifest` (so standalone PWAs and locked login screens display the custom name before hydration), combines cleanly with live speed/paused/queue prefixes, includes the instance name in desktop notifications and sidebar/login branding, and syncs live across multiple open tabs of the same instance via WebSocket.
+
 ## [0.1.1] - 2026-12-10
 
 ### Changed

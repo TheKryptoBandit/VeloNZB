@@ -1,4 +1,42 @@
 import type { UiPreferences, WidgetConfig } from '../api/types';
+import { formatSpeed } from '../utils/format';
+
+export const DEFAULT_TAB_TITLE = 'VeloNZB';
+export const MAX_TAB_TITLE_LEN = 64;
+
+export function sanitizeTabTitle(raw: string | null | undefined): string {
+  if (!raw) return '';
+  return raw
+    .replace(/[\u0000-\u001F\u007F]/g, '')
+    .trim()
+    .slice(0, MAX_TAB_TITLE_LEN);
+}
+
+export function resolveTabTitle(raw: string | null | undefined): string {
+  return sanitizeTabTitle(raw) || DEFAULT_TAB_TITLE;
+}
+
+export function formatDocumentTitle(opts: {
+  tabTitle?: string | null;
+  showSpeedInTitle: boolean;
+  speedUnit: UiPreferences['speedUnit'];
+  speedBps: number;
+  paused: boolean;
+  queueLength: number;
+}): string {
+  const base = resolveTabTitle(opts.tabTitle);
+  if (!opts.showSpeedInTitle) return base;
+  if (opts.paused) return `Paused — ${base}`;
+  if (opts.speedBps > 0) return `${formatSpeed(opts.speedBps, opts.speedUnit)} — ${base}`;
+  return opts.queueLength > 0 ? `(${opts.queueLength}) ${base}` : base;
+}
+
+export function readServerInjectedTabTitle(): string | null {
+  if (typeof document === 'undefined') return null;
+  const meta = document.querySelector('meta[name="velonzb-tab-title"][data-injected="1"]');
+  if (!meta) return null;
+  return sanitizeTabTitle(meta.getAttribute('content'));
+}
 
 export const DEFAULT_WIDGETS: WidgetConfig[] = [
   { id: 'kpi-strip', title: 'Live KPI Strip', visible: true, span: 12 },
@@ -128,6 +166,7 @@ export const DEFAULT_UI_PREFS: UiPreferences = {
   chartStyle: 'area',
   sidebarStyle: 'expanded',
   fontFamily: 'inter',
+  tabTitle: '',
   showSpeedInTitle: true,
   desktopNotifications: false,
   speedUnit: 'MB/s',
@@ -138,12 +177,15 @@ export const DEFAULT_UI_PREFS: UiPreferences = {
 const STORAGE_KEY = 'velonzb_ui_prefs_v1';
 
 export function loadLocalUiPrefs(): UiPreferences {
+  const injectedTabTitle = readServerInjectedTabTitle();
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return DEFAULT_UI_PREFS;
-    return mergeUiPrefs(JSON.parse(raw));
+    const base = raw ? mergeUiPrefs(JSON.parse(raw)) : DEFAULT_UI_PREFS;
+    return injectedTabTitle !== null ? { ...base, tabTitle: injectedTabTitle } : base;
   } catch {
-    return DEFAULT_UI_PREFS;
+    return injectedTabTitle !== null
+      ? { ...DEFAULT_UI_PREFS, tabTitle: injectedTabTitle }
+      : DEFAULT_UI_PREFS;
   }
 }
 
@@ -166,6 +208,7 @@ export function mergeUiPrefs(partial: Partial<UiPreferences> | null | undefined)
   return {
     ...DEFAULT_UI_PREFS,
     ...partial,
+    tabTitle: typeof partial.tabTitle === 'string' ? partial.tabTitle : DEFAULT_UI_PREFS.tabTitle,
     widgets: mergedWidgets,
   };
 }
@@ -193,5 +236,9 @@ export function applyUiPrefsToDom(prefs: UiPreferences) {
   const metaTheme = document.querySelector('meta[name="theme-color"]');
   if (metaTheme) {
     metaTheme.setAttribute('content', prefs.bgBase);
+  }
+  const metaTitle = document.querySelector('meta[name="apple-mobile-web-app-title"]');
+  if (metaTitle) {
+    metaTitle.setAttribute('content', resolveTabTitle(prefs.tabTitle));
   }
 }

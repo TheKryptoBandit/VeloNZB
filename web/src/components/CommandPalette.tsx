@@ -9,6 +9,7 @@ import {
   History,
   Palette,
   Pause,
+  Pencil,
   Play,
   Plus,
   Search,
@@ -36,6 +37,7 @@ interface Props {
   onOpenAdd: () => void;
   onTogglePause: () => void;
   onToggleLogs: () => void;
+  onRenameTab: () => void;
   onSetSpeed: (kbps: number) => void;
   onApplyPreset: (presetId: string) => void;
 }
@@ -48,6 +50,7 @@ export const CommandPalette: React.FC<Props> = ({
   onOpenAdd,
   onTogglePause,
   onToggleLogs,
+  onRenameTab,
   onSetSpeed,
   onApplyPreset,
 }) => {
@@ -75,6 +78,7 @@ export const CommandPalette: React.FC<Props> = ({
         run: onTogglePause,
       },
       { id: 'logs', label: 'Toggle Live Log Console', group: 'Actions', shortcut: 'L', icon: <Terminal className="h-4 w-4" />, run: onToggleLogs },
+      { id: 'rename-tab', label: 'Rename Browser Tab / Instance', group: 'Actions', icon: <Pencil className="h-4 w-4" />, run: onRenameTab },
       { id: 'sp0', label: 'Speed Limit: Unlimited', group: 'Bandwidth', icon: <Gauge className="h-4 w-4" />, run: () => onSetSpeed(0) },
       { id: 'sp50', label: 'Speed Limit: 50 MB/s', group: 'Bandwidth', icon: <Gauge className="h-4 w-4" />, run: () => onSetSpeed(50 * 1024) },
       { id: 'sp20', label: 'Speed Limit: 20 MB/s', group: 'Bandwidth', icon: <Gauge className="h-4 w-4" />, run: () => onSetSpeed(20 * 1024) },
@@ -95,7 +99,7 @@ export const CommandPalette: React.FC<Props> = ({
         run: () => onApplyPreset(p.id),
       })),
     ],
-    [paused, onNavigate, onOpenAdd, onTogglePause, onToggleLogs, onSetSpeed, onApplyPreset],
+    [paused, onNavigate, onOpenAdd, onTogglePause, onToggleLogs, onRenameTab, onSetSpeed, onApplyPreset],
   );
 
   const filtered = useMemo(() => {

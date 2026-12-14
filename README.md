@@ -170,6 +170,7 @@ scrape_configs:
 |---|---|
 | `--config <PATH>` (`VELONZB_CONFIG`) | Path to TOML config file (default `data/config.toml`, `/config/config.toml` in Docker) |
 | `--host` / `--port` (`VELONZB_HOST`, `VELONZB_PORT`) | Override HTTP bind address and port |
+| `--tab-title <TITLE>` (`VELONZB_TAB_TITLE`) | Override browser tab title / instance label (editable live in Web UI) |
 | `--log-level` (`VELONZB_LOG`) | `tracing` filter (e.g. `info`, `velonzb=debug`) |
 | `--log-json` (`VELONZB_LOG_JSON`) | Emit structured JSON logs for Loki / Vector / Grafana |
 | `--generate-config` | Write a default config file and exit |

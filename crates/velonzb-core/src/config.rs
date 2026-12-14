@@ -8,6 +8,21 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+pub const DEFAULT_TAB_TITLE: &str = "VeloNZB";
+pub const MAX_TAB_TITLE_LEN: usize = 64;
+
+/// Sanitizes a custom browser tab title by stripping control characters, trimming whitespace,
+/// and enforcing `MAX_TAB_TITLE_LEN`. Returns an empty string when unset/blank.
+pub fn sanitize_tab_title(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        trimmed.chars().take(MAX_TAB_TITLE_LEN).collect()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -152,6 +167,39 @@ impl AppConfig {
             copy.http.auth_password_hash = "••••••••".to_string();
         }
         copy
+    }
+
+    /// Returns the sanitized custom browser tab title if configured, or `None` for the default.
+    pub fn custom_tab_title(&self) -> Option<String> {
+        let raw = self
+            .ui
+            .get("tabTitle")
+            .or_else(|| self.ui.get("tab_title"))
+            .and_then(|v| v.as_str())?;
+        let clean = sanitize_tab_title(raw);
+        if clean.is_empty() {
+            None
+        } else {
+            Some(clean)
+        }
+    }
+
+    /// Returns the effective browser tab title for this instance, falling back to `"VeloNZB"`.
+    pub fn effective_tab_title(&self) -> String {
+        self.custom_tab_title()
+            .unwrap_or_else(|| DEFAULT_TAB_TITLE.to_string())
+    }
+
+    /// Sets (or clears, if blank) the custom browser tab title in `ui` preferences.
+    pub fn set_tab_title(&mut self, title: &str) {
+        let clean = sanitize_tab_title(title);
+        if !self.ui.is_object() {
+            self.ui = default_ui_preferences();
+        }
+        if let Some(obj) = self.ui.as_object_mut() {
+            obj.insert("tabTitle".to_string(), serde_json::Value::String(clean));
+            obj.remove("tab_title");
+        }
     }
 }
 
@@ -714,6 +762,7 @@ pub fn default_ui_preferences() -> serde_json::Value {
         "chartStyle": "area",
         "sidebarStyle": "expanded",
         "fontFamily": "inter",
+        "tabTitle": "",
         "showSpeedInTitle": true,
         "desktopNotifications": false,
         "speedUnit": "MB/s",
@@ -728,4 +777,33 @@ pub fn default_ui_preferences() -> serde_json::Value {
             { "id": "storage-gauges", "title": "Storage & Engine Info", "visible": true, "span": 5 }
         ]
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_title_sanitization_and_helpers() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.custom_tab_title(), None);
+        assert_eq!(cfg.effective_tab_title(), DEFAULT_TAB_TITLE);
+
+        cfg.set_tab_title("  VeloNZB 4K\r\n  ");
+        assert_eq!(cfg.custom_tab_title().as_deref(), Some("VeloNZB 4K"));
+        assert_eq!(cfg.effective_tab_title(), "VeloNZB 4K");
+
+        // Enforces max length
+        let long = "a".repeat(MAX_TAB_TITLE_LEN + 20);
+        cfg.set_tab_title(&long);
+        assert_eq!(
+            cfg.custom_tab_title().unwrap().chars().count(),
+            MAX_TAB_TITLE_LEN
+        );
+
+        // Clearing resets back to default
+        cfg.set_tab_title("   ");
+        assert_eq!(cfg.custom_tab_title(), None);
+        assert_eq!(cfg.effective_tab_title(), DEFAULT_TAB_TITLE);
+    }
 }

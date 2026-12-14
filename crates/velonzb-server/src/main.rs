@@ -43,6 +43,10 @@ struct Cli {
     #[arg(long, env = "VELONZB_DATA_DIR")]
     data_dir: Option<PathBuf>,
 
+    /// Override browser tab title for this running instance (e.g. "VeloNZB 4K")
+    #[arg(long, env = "VELONZB_TAB_TITLE")]
+    tab_title: Option<String>,
+
     /// Override log level filter (e.g. info, debug, velonzb=debug)
     #[arg(long, env = "VELONZB_LOG", default_value = "info")]
     log_level: String,
@@ -147,6 +151,12 @@ async fn main() -> anyhow::Result<()> {
     if let Some(data_dir) = cli.data_dir {
         cfg.paths.data_dir = data_dir;
     }
+    if let Some(tab_title) = cli.tab_title {
+        let clean = velonzb_core::config::sanitize_tab_title(&tab_title);
+        if !clean.is_empty() {
+            cfg.set_tab_title(&clean);
+        }
+    }
 
     let bind_addr: SocketAddr = format!("{}:{}", cfg.http.host, cfg.http.port).parse()?;
     let api_key_preview = if cfg.http.api_key.is_ascii() && cfg.http.api_key.len() >= 12 {
@@ -171,6 +181,7 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
+        instance = %mgr.config_snapshot().effective_tab_title(),
         addr = %bind_addr,
         config = %cli.config.display(),
         sab_api = %format!("http://{bind_addr}{base_path}/api"),
@@ -608,5 +619,106 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn custom_tab_title_persists_and_injects_html_and_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        let mut cfg = AppConfig::default();
+        cfg.http.api_key = "tabtitletestkey".into();
+        cfg.paths.data_dir = tmp.path().join("data");
+        cfg.paths.incomplete_dir = tmp.path().join("inc");
+        cfg.paths.complete_dir = tmp.path().join("cmp");
+        cfg.paths.nzb_backup_dir = tmp.path().join("bak");
+        cfg.paths.scripts_dir = tmp.path().join("scripts");
+        cfg.paths.watched_dir = tmp.path().join("watch");
+        cfg.save(&cfg_path).unwrap();
+
+        let mgr = DownloadManager::new(cfg_path.clone(), cfg).unwrap();
+        let app = build_app(Arc::clone(&mgr), "");
+
+        // Rename instance tab via PUT /api/v1/ui
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/ui")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"tabTitle":"  VeloNZB 4K\n  ","showSpeedInTitle":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let ui_res = read_json(r).await;
+        assert_eq!(ui_res["tabTitle"], "VeloNZB 4K");
+
+        // Reload from disk to verify persistence
+        let reloaded = AppConfig::load_or_create(&cfg_path).unwrap();
+        assert_eq!(reloaded.custom_tab_title().as_deref(), Some("VeloNZB 4K"));
+
+        // system/info & unauthenticated auth/status both return tab_title
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/system/info")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_json(r).await["tab_title"], "VeloNZB 4K");
+
+        let _ = mgr.update_config(|c| {
+            c.http.require_auth_for_ui = true;
+            Ok(())
+        });
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/auth/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let auth_res = read_json(r).await;
+        assert_eq!(auth_res["require_auth"], true);
+        assert_eq!(auth_res["authenticated"], false);
+        assert_eq!(auth_res["tab_title"], "VeloNZB 4K");
+
+        // Served index.html and manifest.webmanifest reflect the custom tab title
+        let r = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            r.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("<title>VeloNZB 4K</title>"));
+        assert!(html.contains(r#"<meta name="velonzb-tab-title" content="VeloNZB 4K" data-injected="1" />"#));
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/manifest.webmanifest")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let manifest = read_json(r).await;
+        assert_eq!(manifest["name"], "VeloNZB 4K");
+        assert_eq!(manifest["short_name"], "VeloNZB 4K");
     }
 }
