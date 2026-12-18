@@ -1,15 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  CircleArrowUp,
   Copy,
   Cpu,
   Download,
+  ExternalLink,
   Folder,
   Gauge,
   KeyRound,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
+  ShieldCheck,
   Tags,
   Trash2,
   Wrench,
@@ -21,19 +25,27 @@ import type {
   CategoryConfig,
   ExternalToolStatus,
   SabImportReport,
+  UpdateStatus,
   YencBenchmarkResult,
 } from '../api/types';
+import { formatBytes, formatRelativeTime } from '../utils/format';
+
+export type SettingsTab = 'engine' | 'paths' | 'categories' | 'tools' | 'api' | 'updates' | 'bench';
 
 interface Props {
+  initialTab?: SettingsTab;
   onConfigSaved: () => void;
   onToast: (kind: 'success' | 'error' | 'info', msg: string) => void;
 }
 
-export const Settings: React.FC<Props> = ({ onConfigSaved, onToast }) => {
-  const [tab, setTab] = useState<'engine' | 'paths' | 'categories' | 'tools' | 'api' | 'bench'>('engine');
+export const Settings: React.FC<Props> = ({ initialTab, onConfigSaved, onToast }) => {
+  const [tab, setTab] = useState<SettingsTab>(initialTab ?? 'engine');
   const [cfg, setCfg] = useState<AppConfig | null>(null);
   const [tools, setTools] = useState<ExternalToolStatus[]>([]);
   const [scripts, setScripts] = useState<string[]>([]);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [waitForIdle, setWaitForIdle] = useState(true);
   const [benchBusy, setBenchBusy] = useState(false);
   const [benchMb, setBenchMb] = useState(64);
   const [benchRes, setBenchRes] = useState<{
@@ -57,15 +69,17 @@ export const Settings: React.FC<Props> = ({ onConfigSaved, onToast }) => {
 
   const load = async () => {
     try {
-      const [c, t, sc] = await Promise.all([
+      const [c, t, sc, upd] = await Promise.all([
         api.getConfig(),
         api.systemTools(),
         api.systemScripts(),
+        api.getUpdates().catch(() => null),
       ]);
       setCfg(c);
       setNewAuthUser(c.http.auth_username || 'admin');
       setTools(t);
       setScripts(sc);
+      if (upd) setUpdateStatus(upd);
     } catch (e) {
       onToast('error', e instanceof Error ? e.message : 'Failed loading config');
     }
@@ -74,6 +88,29 @@ export const Settings: React.FC<Props> = ({ onConfigSaved, onToast }) => {
   useEffect(() => {
     load();
   }, []);
+
+  useEffect(() => {
+    if (initialTab) setTab(initialTab);
+  }, [initialTab]);
+
+  // Poll live update progress while an update/rollback is active
+  const activeUpdatePhase = updateStatus?.phase;
+  useEffect(() => {
+    if (
+      !activeUpdatePhase ||
+      activeUpdatePhase === 'idle' ||
+      activeUpdatePhase === 'error'
+    ) {
+      return;
+    }
+    const id = window.setInterval(() => {
+      api
+        .getUpdates()
+        .then(setUpdateStatus)
+        .catch(() => {});
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [activeUpdatePhase]);
 
   if (!cfg) {
     return (
@@ -90,6 +127,7 @@ export const Settings: React.FC<Props> = ({ onConfigSaved, onToast }) => {
         paths: cfg.paths,
         engine: cfg.engine,
         tools: cfg.tools,
+        updates: cfg.updates,
       });
       setCfg(updated);
       onConfigSaved();
@@ -138,6 +176,7 @@ export const Settings: React.FC<Props> = ({ onConfigSaved, onToast }) => {
           ['categories', 'Categories', Tags],
           ['tools', 'External Tools', Wrench],
           ['api', 'API & *arr Apps', KeyRound],
+          ['updates', 'Updates', CircleArrowUp],
           ['bench', 'Benchmark & Backup', Gauge],
         ] as const).map(([id, label, Icon]) => (
           <button
@@ -146,6 +185,9 @@ export const Settings: React.FC<Props> = ({ onConfigSaved, onToast }) => {
             className={`velo-btn !text-xs ${tab === id ? 'velo-btn-primary' : ''}`}
           >
             <Icon className="h-3.5 w-3.5" /> {label}
+            {id === 'updates' && updateStatus?.update_available && (
+              <span className="ml-1 h-2 w-2 rounded-full bg-emerald-400" />
+            )}
           </button>
         ))}
       </div>
@@ -1069,6 +1111,432 @@ export const Settings: React.FC<Props> = ({ onConfigSaved, onToast }) => {
             </pre>
             <p className="opacity-70">
               Exports throughput, active connections, RAM article cache usage/flushes, disk write rate, volume free space, CPU/RSS, history totals, and per-server latency/health/circuit-breaker metrics.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {tab === 'updates' && (
+        <div className="space-y-4 text-xs">
+          <div className="velo-card p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold">Application Updates</h2>
+                  <span
+                    className="velo-badge !text-[10px] font-mono"
+                    style={{ backgroundColor: 'var(--velo-elevated)', color: 'var(--velo-accent)' }}
+                  >
+                    v{updateStatus?.current_version ?? '0.3.0'}
+                  </span>
+                  {updateStatus?.running_override ? (
+                    <span className="velo-badge !text-[10px] bg-cyan-500/15 text-cyan-300">
+                      Self-Updated Binary
+                      {updateStatus.image_version ? ` (image v${updateStatus.image_version})` : ''}
+                    </span>
+                  ) : updateStatus?.image_version ? (
+                    <span
+                      className="velo-badge !text-[10px]"
+                      style={{ backgroundColor: 'var(--velo-elevated)' }}
+                    >
+                      Docker Image v{updateStatus.image_version}
+                    </span>
+                  ) : (
+                    <span
+                      className="velo-badge !text-[10px]"
+                      style={{ backgroundColor: 'var(--velo-elevated)' }}
+                    >
+                      Standalone
+                    </span>
+                  )}
+                </div>
+                <p style={{ color: 'var(--velo-muted)' }}>
+                  Platform: <span className="font-mono">{updateStatus?.platform ?? 'unknown'}</span>
+                  {updateStatus?.expected_asset && (
+                    <>
+                      {' · '}Asset: <span className="font-mono">{updateStatus.expected_asset}</span>
+                    </>
+                  )}
+                  {updateStatus?.checked_at && (
+                    <> · Last checked {formatRelativeTime(updateStatus.checked_at)}</>
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={
+                  checkingUpdates ||
+                  (updateStatus != null &&
+                    updateStatus.phase !== 'idle' &&
+                    updateStatus.phase !== 'error')
+                }
+                onClick={async () => {
+                  setCheckingUpdates(true);
+                  try {
+                    const st = await api.checkUpdates();
+                    setUpdateStatus(st);
+                    onConfigSaved();
+                    if (st.update_available && st.latest) {
+                      onToast('info', `Update available: v${st.latest.version}`);
+                    } else {
+                      onToast('success', `VeloNZB v${st.current_version} is up to date`);
+                    }
+                  } catch (e) {
+                    onToast('error', e instanceof Error ? e.message : 'Update check failed');
+                  } finally {
+                    setCheckingUpdates(false);
+                  }
+                }}
+                className="velo-btn"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdates ? 'animate-spin' : ''}`} />
+                {checkingUpdates ? 'Checking...' : 'Check Now'}
+              </button>
+            </div>
+
+            {/* Active progress / status banner */}
+            {updateStatus && updateStatus.phase !== 'idle' && (
+              <div
+                className="velo-elevated p-4 space-y-2.5 border"
+                style={{
+                  borderColor:
+                    updateStatus.phase === 'error'
+                      ? 'rgba(244, 63, 94, 0.45)'
+                      : 'color-mix(in srgb, var(--velo-accent) 40%, transparent)',
+                }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-semibold">
+                    {updateStatus.phase === 'error' ? (
+                      <XCircle className="h-4 w-4 text-rose-400" />
+                    ) : (
+                      <RefreshCw className="h-4 w-4 animate-spin" style={{ color: 'var(--velo-accent)' }} />
+                    )}
+                    <span className="capitalize">
+                      {updateStatus.phase.replace(/_/g, ' ')}
+                    </span>
+                    {updateStatus.phase === 'downloading' && (
+                      <span className="font-mono tabular-nums" style={{ color: 'var(--velo-accent)' }}>
+                        {updateStatus.progress_percent.toFixed(0)}%
+                      </span>
+                    )}
+                  </div>
+                  {(updateStatus.phase === 'downloading' ||
+                    updateStatus.phase === 'waiting_for_idle') && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const st = await api.cancelUpdate();
+                        setUpdateStatus(st);
+                        onToast('info', 'Update cancelled');
+                      }}
+                      className="velo-btn !py-1 !px-2.5 !text-[11px]"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+                {updateStatus.message && (
+                  <div
+                    className={updateStatus.phase === 'error' ? 'text-rose-300' : ''}
+                    style={updateStatus.phase === 'error' ? undefined : { color: 'var(--velo-muted)' }}
+                  >
+                    {updateStatus.message}
+                  </div>
+                )}
+                {updateStatus.phase === 'downloading' && (
+                  <div
+                    className="h-2 rounded-full overflow-hidden"
+                    style={{ backgroundColor: 'var(--velo-bg)' }}
+                  >
+                    <div
+                      className="h-full transition-all duration-300"
+                      style={{
+                        width: `${updateStatus.progress_percent}%`,
+                        backgroundColor: 'var(--velo-accent)',
+                      }}
+                    />
+                  </div>
+                )}
+                {updateStatus.phase === 'restarting' && (
+                  <div className="text-[11px] text-emerald-300">
+                    Reconnecting automatically — this tab will reload onto the updated version once VeloNZB is back up.
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Update Available Card */}
+            {updateStatus?.update_available && updateStatus.latest ? (
+              <div
+                className="rounded-xl border p-4 space-y-3"
+                style={{
+                  borderColor: 'color-mix(in srgb, var(--velo-accent) 40%, transparent)',
+                  backgroundColor: 'color-mix(in srgb, var(--velo-accent) 7%, transparent)',
+                }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-bold text-emerald-300">
+                        Update Available: {updateStatus.latest.tag}
+                      </span>
+                      {updateStatus.latest.prerelease && (
+                        <span className="velo-badge !text-[10px] bg-amber-500/20 text-amber-300">
+                          Pre-release
+                        </span>
+                      )}
+                      {updateStatus.latest.asset_size && (
+                        <span className="text-[11px] tabular-nums" style={{ color: 'var(--velo-muted)' }}>
+                          {formatBytes(updateStatus.latest.asset_size)} · SHA-256 verified
+                        </span>
+                      )}
+                    </div>
+                    {updateStatus.latest.published_at && (
+                      <div className="text-[11px]" style={{ color: 'var(--velo-muted)' }}>
+                        Published {formatRelativeTime(updateStatus.latest.published_at)}
+                      </div>
+                    )}
+                  </div>
+                  <a
+                    href={updateStatus.latest.html_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="velo-btn !py-1 !px-2.5 !text-[11px]"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" /> View on GitHub
+                  </a>
+                </div>
+
+                {updateStatus.self_update_supported &&
+                updateStatus.latest.asset_url &&
+                updateStatus.latest.checksums_url ? (
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={waitForIdle}
+                        onChange={(e) => setWaitForIdle(e.target.checked)}
+                      />
+                      <span>Wait for active downloads &amp; post-processing to finish before restarting</span>
+                    </label>
+                    <button
+                      type="button"
+                      disabled={
+                        updateStatus.phase !== 'idle' && updateStatus.phase !== 'error'
+                      }
+                      onClick={async () => {
+                        try {
+                          const st = await api.applyUpdate(waitForIdle);
+                          setUpdateStatus(st);
+                          onToast(
+                            'info',
+                            `Downloading and verifying ${updateStatus.latest?.tag ?? 'update'}...`,
+                          );
+                        } catch (e) {
+                          onToast('error', e instanceof Error ? e.message : 'Failed starting update');
+                        }
+                      }}
+                      className="velo-btn velo-btn-primary"
+                    >
+                      <ShieldCheck className="h-4 w-4" />
+                      Install {updateStatus.latest.tag} &amp; Restart
+                    </button>
+                  </div>
+                ) : (
+                  <div className="velo-elevated p-3 space-y-1.5" style={{ color: 'var(--velo-muted)' }}>
+                    <div>
+                      {updateStatus.self_update_reason ??
+                        `Release ${updateStatus.latest.tag} does not include verified binary assets for ${updateStatus.platform} yet (GitHub Actions may still be publishing, or update via Docker pull).`}
+                    </div>
+                    <div className="flex items-center gap-2 font-mono text-[11px]">
+                      <span>docker pull ghcr.io/{cfg.updates.github_repo.toLowerCase()}:latest</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          copy(
+                            `docker pull ghcr.io/${cfg.updates.github_repo.toLowerCase()}:latest`,
+                            'docker pull command',
+                          )
+                        }
+                        className="velo-btn !py-0.5 !px-2 !text-[10px]"
+                      >
+                        <Copy className="h-3 w-3" /> Copy
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {updateStatus.latest.body && (
+                  <div className="space-y-1 pt-1">
+                    <div className="font-semibold">Release Notes</div>
+                    <pre
+                      className="velo-elevated p-3 overflow-auto font-mono text-[11px] max-h-56 whitespace-pre-wrap"
+                      style={{ color: 'var(--velo-text)' }}
+                    >
+                      {updateStatus.latest.body}
+                    </pre>
+                  </div>
+                )}
+              </div>
+            ) : updateStatus?.latest ? (
+              <div className="velo-elevated p-3.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-emerald-300 font-medium">
+                  <CheckCircle2 className="h-4 w-4" />
+                  <span>
+                    You&apos;re up to date — running VeloNZB v{updateStatus.current_version} (latest:{' '}
+                    {updateStatus.latest.tag})
+                  </span>
+                </div>
+                <a
+                  href={updateStatus.latest.html_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="velo-btn !py-1 !px-2.5 !text-[11px]"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" /> Release Notes
+                </a>
+              </div>
+            ) : (
+              <div className="velo-elevated p-3.5" style={{ color: 'var(--velo-muted)' }}>
+                Click <strong>Check Now</strong> to query GitHub Releases ({cfg.updates.github_repo}).
+                {updateStatus?.self_update_reason && (
+                  <div className="mt-1 text-[11px] opacity-80">{updateStatus.self_update_reason}</div>
+                )}
+              </div>
+            )}
+
+            {/* Rollback section when an override binary is active */}
+            {updateStatus?.can_rollback && (
+              <div
+                className="pt-3 border-t flex flex-wrap items-center justify-between gap-3"
+                style={{ borderColor: 'var(--velo-border)' }}
+              >
+                <div>
+                  <div className="font-semibold">Rollback Previous Version</div>
+                  <div style={{ color: 'var(--velo-muted)' }}>
+                    Revert from v{updateStatus.current_version} back to{' '}
+                    <span className="font-mono">
+                      {updateStatus.rollback_version
+                        ? `v${updateStatus.rollback_version.replace(/^v/i, '')}`
+                        : 'previous binary'}
+                    </span>{' '}
+                    and restart immediately.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={updateStatus.phase !== 'idle' && updateStatus.phase !== 'error'}
+                  onClick={async () => {
+                    if (
+                      !confirm(
+                        `Roll back VeloNZB to ${updateStatus.rollback_version || 'the previous version'} and restart?`,
+                      )
+                    ) {
+                      return;
+                    }
+                    try {
+                      const st = await api.rollbackUpdate();
+                      setUpdateStatus(st);
+                      onToast('info', 'Rolling back and restarting VeloNZB...');
+                    } catch (e) {
+                      onToast('error', e instanceof Error ? e.message : 'Rollback failed');
+                    }
+                  }}
+                  className="velo-btn"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Rollback to{' '}
+                  {updateStatus.rollback_version
+                    ? `v${updateStatus.rollback_version.replace(/^v/i, '')}`
+                    : 'Previous'}
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="velo-card p-5 space-y-4">
+            <h3 className="text-sm font-semibold">Update Preferences</h3>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <label className="flex flex-col gap-1">
+                <span style={{ color: 'var(--velo-muted)' }}>Check Interval (hours, 1–168)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={168}
+                  className="velo-input"
+                  value={cfg.updates.check_interval_hours}
+                  onChange={(e) =>
+                    setCfg({
+                      ...cfg,
+                      updates: {
+                        ...cfg.updates,
+                        check_interval_hours: Math.max(1, Math.min(168, Number(e.target.value) || 6)),
+                      },
+                    })
+                  }
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span style={{ color: 'var(--velo-muted)' }}>GitHub Repository (owner/repo)</span>
+                <input
+                  className="velo-input font-mono"
+                  value={cfg.updates.github_repo}
+                  onChange={(e) =>
+                    setCfg({
+                      ...cfg,
+                      updates: { ...cfg.updates, github_repo: e.target.value },
+                    })
+                  }
+                />
+              </label>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 pt-2 border-t" style={{ borderColor: 'var(--velo-border)' }}>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={cfg.updates.check_enabled}
+                  onChange={(e) =>
+                    setCfg({
+                      ...cfg,
+                      updates: { ...cfg.updates, check_enabled: e.target.checked },
+                    })
+                  }
+                />
+                <span>Check GitHub Releases automatically</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={cfg.updates.auto_update_on_idle}
+                  onChange={(e) =>
+                    setCfg({
+                      ...cfg,
+                      updates: { ...cfg.updates, auto_update_on_idle: e.target.checked },
+                    })
+                  }
+                />
+                <span>Auto-install updates when queue &amp; post-proc are idle</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={cfg.updates.include_prereleases}
+                  onChange={(e) =>
+                    setCfg({
+                      ...cfg,
+                      updates: { ...cfg.updates, include_prereleases: e.target.checked },
+                    })
+                  }
+                />
+                <span>Include pre-releases (beta / RC)</span>
+              </label>
+            </div>
+            <p className="text-[11px]" style={{ color: 'var(--velo-muted)' }}>
+              Verified self-updates download the matching signed-SHA256 Linux binary into{' '}
+              <code className="font-mono">/config/bin/velonzb</code>, smoke-test <code className="font-mono">--version</code>,
+              and automatically roll back if startup ever fails. Whenever you later pull a newer Docker image, the
+              container automatically switches to the newer image binary and cleans up old overrides.
             </p>
           </div>
         </div>

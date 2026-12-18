@@ -495,6 +495,7 @@ export interface AppConfig {
     par2_threads: number;
     par2_extra_args: string[];
   };
+  updates: UpdateConfig;
   servers: ServerConfig[];
   categories: CategoryConfig[];
   rules: RuleConfig[];
@@ -666,6 +667,58 @@ export interface SabImportReport {
   notes: string[];
 }
 
+export interface UpdateConfig {
+  check_enabled: boolean;
+  check_interval_hours: number;
+  include_prereleases: boolean;
+  auto_update_on_idle: boolean;
+  github_repo: string;
+}
+
+export interface ReleaseInfo {
+  tag: string;
+  version: string;
+  name: string;
+  body: string;
+  html_url: string;
+  published_at: string | null;
+  prerelease: boolean;
+  asset_name: string | null;
+  asset_url: string | null;
+  asset_size: number | null;
+  checksums_url: string | null;
+}
+
+export type UpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'downloading'
+  | 'verifying'
+  | 'waiting_for_idle'
+  | 'installing'
+  | 'restarting'
+  | 'error';
+
+export interface UpdateStatus {
+  current_version: string;
+  image_version: string | null;
+  running_override: boolean;
+  platform: string;
+  expected_asset: string | null;
+  self_update_supported: boolean;
+  self_update_reason: string | null;
+  can_rollback: boolean;
+  rollback_version: string | null;
+  update_available: boolean;
+  latest: ReleaseInfo | null;
+  checked_at: string | null;
+  phase: UpdatePhase;
+  progress_percent: number;
+  message: string | null;
+  last_error: string | null;
+  pending_version: string | null;
+}
+
 export interface SystemInfo {
   name: string;
   tab_title?: string;
@@ -680,6 +733,7 @@ export interface SystemInfo {
   postproc_paused: boolean;
   speed_limit_kbps: number;
   prioritize_episodes_by_season_order?: boolean;
+  update_available?: string | null;
   totals: {
     day_bytes: number;
     week_bytes: number;

@@ -11,8 +11,8 @@ use std::sync::Arc;
 use velonzb_core::auth;
 use velonzb_core::config::{
     generate_api_key, AppConfig, CategoryConfig, EngineConfig, HttpConfig, PathsConfig,
-    RssFeedConfig, ScheduleRuleConfig, ServerConfig, ToolsConfig, WatchedFolderConfig,
-    WebhookConfig,
+    RssFeedConfig, ScheduleRuleConfig, ServerConfig, ToolsConfig, UpdateConfig,
+    WatchedFolderConfig, WebhookConfig,
 };
 use velonzb_core::error::VeloError;
 use velonzb_core::models::AddNzbOptions;
@@ -41,6 +41,11 @@ pub fn build_api_router(mgr: Arc<DownloadManager>) -> Router<Arc<DownloadManager
         .route("/system/logs", get(system_logs))
         .route("/system/telemetry", get(system_telemetry))
         .route("/system/benchmark", post(system_benchmark))
+        .route("/system/updates", get(system_updates))
+        .route("/system/updates/check", post(system_updates_check))
+        .route("/system/updates/apply", post(system_updates_apply))
+        .route("/system/updates/cancel", post(system_updates_cancel))
+        .route("/system/updates/rollback", post(system_updates_rollback))
         // Queue
         .route("/queue", get(queue_list))
         .route("/queue/upload", post(queue_upload))
@@ -327,6 +332,7 @@ async fn system_info(State(mgr): State<Arc<DownloadManager>>) -> impl IntoRespon
         "postproc_paused": mgr.is_postproc_paused(),
         "speed_limit_kbps": mgr.current_speed_limit_kbps(),
         "prioritize_episodes_by_season_order": cfg.engine.prioritize_episodes_by_season_order,
+        "update_available": mgr.update_available_version(),
         "totals": {
             "day_bytes": day,
             "week_bytes": week,
@@ -385,6 +391,49 @@ async fn system_benchmark(
         "scalar": scalar,
         "speedup": speedup
     }))
+}
+
+async fn system_updates(State(mgr): State<Arc<DownloadManager>>) -> impl IntoResponse {
+    Json(mgr.update_status())
+}
+
+async fn system_updates_check(State(mgr): State<Arc<DownloadManager>>) -> impl IntoResponse {
+    match mgr.check_for_updates().await {
+        Ok(st) => (StatusCode::OK, Json(json!(st))),
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ApplyUpdateBody {
+    #[serde(default = "default_wait_idle")]
+    wait_for_idle: bool,
+}
+
+fn default_wait_idle() -> bool {
+    true
+}
+
+async fn system_updates_apply(
+    State(mgr): State<Arc<DownloadManager>>,
+    body: Option<Json<ApplyUpdateBody>>,
+) -> impl IntoResponse {
+    let wait_for_idle = body.map(|b| b.0.wait_for_idle).unwrap_or(true);
+    match mgr.apply_update(wait_for_idle).await {
+        Ok(st) => (StatusCode::ACCEPTED, Json(json!(st))),
+        Err(e) => err_resp(e),
+    }
+}
+
+async fn system_updates_cancel(State(mgr): State<Arc<DownloadManager>>) -> impl IntoResponse {
+    Json(mgr.cancel_pending_update())
+}
+
+async fn system_updates_rollback(State(mgr): State<Arc<DownloadManager>>) -> impl IntoResponse {
+    match mgr.rollback_update().await {
+        Ok(st) => (StatusCode::ACCEPTED, Json(json!(st))),
+        Err(e) => err_resp(e),
+    }
 }
 
 async fn queue_list(State(mgr): State<Arc<DownloadManager>>) -> impl IntoResponse {
@@ -1243,6 +1292,7 @@ struct ConfigPatchBody {
     paths: Option<PathsConfig>,
     engine: Option<EngineConfig>,
     tools: Option<ToolsConfig>,
+    updates: Option<UpdateConfig>,
 }
 
 async fn config_patch(
@@ -1268,6 +1318,10 @@ async fn config_patch(
         }
         if let Some(t) = body.tools {
             c.tools = t;
+        }
+        if let Some(mut u) = body.updates {
+            u.check_interval_hours = u.check_interval_hours.clamp(1, 168);
+            c.updates = u;
         }
         Ok(())
     }) {

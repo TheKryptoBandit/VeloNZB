@@ -5,6 +5,14 @@ All notable changes to **VeloNZB** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-18
+
+### Added
+- **Verified In-App Self-Update & Rollback (`Settings → Updates`):** Check GitHub Releases automatically or on demand, view release notes, and apply 1-click updates right inside VeloNZB without manual Portainer/Docker redeploys. Downloads the native `linux/amd64` or `linux/arm64` binary, verifies its SHA-256 digest against `SHA256SUMS.txt`, smoke-tests `--version`, optionally waits for active downloads and post-processing to finish, atomically installs into `/config/bin/velonzb` (preserving `.prev` for 1-click rollback), and restarts cleanly while open browser tabs auto-reload onto the new version.
+- **Zero-Brick Docker Entrypoint Supervisor:** Upgraded `docker-entrypoint.sh` to handle in-container re-exec on self-update/rollback (exit code `75`), automatically roll back to the previous override or base image if a newly installed binary fails to bind HTTP on boot, and automatically clean up stale overrides whenever a newer Docker image is pulled later.
+- **Optional Auto-Update on Idle & Update Badges:** Added `[updates]` configuration (`check_enabled`, `check_interval_hours`, `auto_update_on_idle`, `include_prereleases`, `github_repo`), REST endpoints (`/api/v1/system/updates`, `/check`, `/apply`, `/cancel`, `/rollback`), sidebar/top-nav update badges, and a `Ctrl+K` **Check for VeloNZB Updates** action.
+- **Release Binary Assets in CI:** Added a `binary-export` stage in `Dockerfile` and updated `.github/workflows/docker.yml` so every GitHub Release automatically attaches native `velonzb-linux-amd64`, `velonzb-linux-arm64`, and `SHA256SUMS.txt` alongside the multi-arch GHCR Docker image.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added

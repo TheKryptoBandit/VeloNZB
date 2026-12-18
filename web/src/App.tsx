@@ -47,7 +47,7 @@ import { History } from './pages/History';
 import { Queue } from './pages/Queue';
 import { Rules } from './pages/Rules';
 import { Servers } from './pages/Servers';
-import { Settings } from './pages/Settings';
+import { Settings, type SettingsTab } from './pages/Settings';
 import {
   applyUiPrefsToDom,
   DEFAULT_TAB_TITLE,
@@ -74,6 +74,7 @@ const NAV_ITEMS: { id: PageId; label: string; icon: React.ComponentType<{ classN
 
 export const App: React.FC = () => {
   const [page, setPage] = useState<PageId>('dashboard');
+  const [settingsTab, setSettingsTab] = useState<SettingsTab | undefined>(undefined);
   const [prefs, setPrefs] = useState<UiPreferences>(() => {
     const initial = loadLocalUiPrefs();
     applyUiPrefsToDom(initial);
@@ -690,7 +691,7 @@ export const App: React.FC = () => {
               {effectiveTitle}
             </span>
             <span className="text-[10px] font-mono opacity-55 shrink-0">
-              v{sysInfo?.version || '0.2.0'}
+              v{sysInfo?.version || '0.3.0'}
             </span>
             <button
               type="button"
@@ -731,7 +732,7 @@ export const App: React.FC = () => {
                   key={id}
                   onClick={() => setPage(id)}
                   title={isRail ? label : undefined}
-                  className={`w-full flex items-center gap-2.5 rounded-lg text-sm font-medium transition-all cursor-pointer ${
+                  className={`relative w-full flex items-center gap-2.5 rounded-lg text-sm font-medium transition-all cursor-pointer ${
                     isRail ? 'justify-center p-2.5' : 'px-3 py-2'
                   }`}
                   style={{
@@ -753,6 +754,26 @@ export const App: React.FC = () => {
                     >
                       {queue.length}
                     </span>
+                  )}
+                  {id === 'settings' && sysInfo?.update_available && (
+                    isRail ? (
+                      <span
+                        className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-emerald-400"
+                        title={`Update available: v${sysInfo.update_available}`}
+                      />
+                    ) : (
+                      <span
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSettingsTab('updates');
+                          setPage('settings');
+                        }}
+                        title={`Update available: v${sysInfo.update_available}`}
+                        className="ml-auto velo-badge !text-[10px] !py-0 bg-emerald-500/20 text-emerald-300"
+                      >
+                        v{sysInfo.update_available}
+                      </span>
+                    )
                   )}
                 </button>
               );
@@ -827,6 +848,12 @@ export const App: React.FC = () => {
                       }}
                     >
                       <Icon className="h-3.5 w-3.5" /> {label}
+                      {id === 'settings' && sysInfo?.update_available && (
+                        <span
+                          className="h-2 w-2 rounded-full bg-emerald-400"
+                          title={`Update available: v${sysInfo.update_available}`}
+                        />
+                      )}
                     </button>
                   );
                 })}
@@ -1000,7 +1027,13 @@ export const App: React.FC = () => {
           {page === 'customize' && (
             <Customize prefs={prefs} onChange={updatePrefs} onToast={toast} />
           )}
-          {page === 'settings' && <Settings onConfigSaved={refreshMeta} onToast={toast} />}
+          {page === 'settings' && (
+            <Settings
+              initialTab={settingsTab}
+              onConfigSaved={refreshMeta}
+              onToast={toast}
+            />
+          )}
         </main>
       </div>
 
@@ -1050,6 +1083,10 @@ export const App: React.FC = () => {
         onToggleSeasonOrder={toggleSeasonOrder}
         onSortByEpisode={sortByEpisode}
         onToggleLogs={() => setLogsOpen((v) => !v)}
+        onCheckUpdates={() => {
+          setSettingsTab('updates');
+          setPage('settings');
+        }}
         onRenameTab={() => setRenameOpen(true)}
         onSetSpeed={(kbps) =>
           api

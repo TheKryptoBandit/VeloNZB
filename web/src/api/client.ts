@@ -24,6 +24,7 @@ import type {
   SystemInfo,
   TelemetrySnapshot,
   UiPreferences,
+  UpdateStatus,
   WatchedFolderConfig,
   WebhookConfig,
   YencBenchmarkResult,
@@ -109,6 +110,15 @@ export const api = {
       '/system/benchmark',
       { method: 'POST', body: JSON.stringify({ size_mb, compare_scalar }) },
     ),
+  getUpdates: () => req<UpdateStatus>('/system/updates'),
+  checkUpdates: () => req<UpdateStatus>('/system/updates/check', { method: 'POST' }),
+  applyUpdate: (waitForIdle = true) =>
+    req<UpdateStatus>('/system/updates/apply', {
+      method: 'POST',
+      body: JSON.stringify({ wait_for_idle: waitForIdle }),
+    }),
+  cancelUpdate: () => req<UpdateStatus>('/system/updates/cancel', { method: 'POST' }),
+  rollbackUpdate: () => req<UpdateStatus>('/system/updates/rollback', { method: 'POST' }),
 
   getQueue: () =>
     req<{
@@ -262,8 +272,9 @@ export const api = {
     req<WatchedFolderConfig[]>('/watched-folders', { method: 'PUT', body: JSON.stringify(folders) }),
 
   getConfig: () => req<AppConfig>('/config'),
-  patchConfig: (patch: Partial<Pick<AppConfig, 'http' | 'paths' | 'engine' | 'tools'>>) =>
-    req<AppConfig>('/config', { method: 'PATCH', body: JSON.stringify(patch) }),
+  patchConfig: (
+    patch: Partial<Pick<AppConfig, 'http' | 'paths' | 'engine' | 'tools' | 'updates'>>,
+  ) => req<AppConfig>('/config', { method: 'PATCH', body: JSON.stringify(patch) }),
   rotateKeys: (which: 'api' | 'nzb' | 'both' = 'both') =>
     req<{ api_key: string; nzb_key: string }>('/config/rotate-keys', {
       method: 'POST',

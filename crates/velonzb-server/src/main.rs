@@ -174,6 +174,7 @@ async fn main() -> anyhow::Result<()> {
         .trim_end_matches('/')
         .to_string();
 
+    let data_dir = cfg.paths.data_dir.clone();
     let mgr = DownloadManager::new(cli.config.clone(), cfg)?;
     mgr.start();
 
@@ -191,6 +192,8 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    // Confirm clean startup to `docker-entrypoint.sh` (clears self-update crash-loop marker)
+    velonzb_engine::mark_boot_verified(&data_dir);
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
@@ -707,6 +710,41 @@ mod tests {
 
         let reloaded = AppConfig::load_or_create(&cfg_path).unwrap();
         assert!(reloaded.engine.prioritize_episodes_by_season_order);
+
+        // Update status endpoint & updates config persistence
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/system/updates")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let upd_st = read_json(r).await;
+        assert_eq!(upd_st["current_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(upd_st["phase"], "idle");
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"updates":{"check_enabled":true,"check_interval_hours":12,"include_prereleases":false,"auto_update_on_idle":true,"github_repo":"TheKryptoBandit/VeloNZB"}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let patched_cfg = read_json(r).await;
+        assert_eq!(patched_cfg["updates"]["auto_update_on_idle"], true);
+        assert_eq!(patched_cfg["updates"]["check_interval_hours"], 12);
 
         let _ = mgr.update_config(|c| {
             c.http.require_auth_for_ui = true;

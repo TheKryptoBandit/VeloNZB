@@ -176,6 +176,32 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Export native ${{ matrix.arch }} binary for GitHub Release
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: binary-export
+          platforms: ${{ matrix.platform }}
+          outputs: type=local,dest=/tmp/bin-export
+          cache-from: type=gha,scope=${{ matrix.arch }}
+
+      - name: Prepare native binary artifact
+        run: |
+          mkdir -p /tmp/release-bin
+          BIN="$(find /tmp/bin-export -maxdepth 2 -type f -name velonzb | head -n 1)"
+          test -n "$BIN"
+          cp "$BIN" "/tmp/release-bin/velonzb-linux-${{ matrix.arch }}"
+          chmod +x "/tmp/release-bin/velonzb-linux-${{ matrix.arch }}"
+          ls -lh "/tmp/release-bin/velonzb-linux-${{ matrix.arch }}"
+
+      - name: Upload native binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.arch }}
+          path: /tmp/release-bin/velonzb-linux-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
+
   merge:
     name: Publish Multi-Arch Manifest
     runs-on: ubuntu-latest
@@ -251,6 +277,19 @@ jobs:
           git tag -a "${TAG}" -m "VeloNZB ${TAG}" "${{ github.sha }}"
           git push origin "refs/tags/${TAG}"
 
+      - name: Download native binary artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/release-assets
+          pattern: binary-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: /tmp/release-assets
+        run: |
+          sha256sum velonzb-linux-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - name: Generate release notes and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -266,6 +305,9 @@ jobs:
             /tmp/release-notes.md
           cat /tmp/release-notes.md
           gh release create "${TAG}" \
+            /tmp/release-assets/velonzb-linux-amd64 \
+            /tmp/release-assets/velonzb-linux-arm64 \
+            /tmp/release-assets/SHA256SUMS.txt \
             --title "VeloNZB ${TAG}" \
             --notes-file /tmp/release-notes.md \
             --latest

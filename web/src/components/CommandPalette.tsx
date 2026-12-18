@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  CircleArrowUp,
   Clock,
   Cpu,
   Download,
@@ -41,6 +42,7 @@ interface Props {
   onToggleSeasonOrder: () => void;
   onSortByEpisode: () => void;
   onToggleLogs: () => void;
+  onCheckUpdates: () => void;
   onRenameTab: () => void;
   onSetSpeed: (kbps: number) => void;
   onApplyPreset: (presetId: string) => void;
@@ -57,6 +59,7 @@ export const CommandPalette: React.FC<Props> = ({
   onToggleSeasonOrder,
   onSortByEpisode,
   onToggleLogs,
+  onCheckUpdates,
   onRenameTab,
   onSetSpeed,
   onApplyPreset,
@@ -101,6 +104,7 @@ export const CommandPalette: React.FC<Props> = ({
         icon: <ListOrdered className="h-4 w-4" />,
         run: onSortByEpisode,
       },
+      { id: 'check-updates', label: 'Check for VeloNZB Updates', group: 'Actions', icon: <CircleArrowUp className="h-4 w-4" />, run: onCheckUpdates },
       { id: 'rename-tab', label: 'Rename Browser Tab / Instance', group: 'Actions', icon: <Pencil className="h-4 w-4" />, run: onRenameTab },
       { id: 'sp0', label: 'Speed Limit: Unlimited', group: 'Bandwidth', icon: <Gauge className="h-4 w-4" />, run: () => onSetSpeed(0) },
       { id: 'sp50', label: 'Speed Limit: 50 MB/s', group: 'Bandwidth', icon: <Gauge className="h-4 w-4" />, run: () => onSetSpeed(50 * 1024) },
@@ -131,6 +135,7 @@ export const CommandPalette: React.FC<Props> = ({
       onToggleSeasonOrder,
       onSortByEpisode,
       onToggleLogs,
+      onCheckUpdates,
       onRenameTab,
       onSetSpeed,
       onApplyPreset,

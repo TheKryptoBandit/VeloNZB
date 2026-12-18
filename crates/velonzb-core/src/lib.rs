@@ -13,6 +13,7 @@ pub mod sab_import;
 pub mod sfv;
 pub mod sorter;
 pub mod throttle;
+pub mod updater;
 pub mod yenc;
 
 pub use config::AppConfig;

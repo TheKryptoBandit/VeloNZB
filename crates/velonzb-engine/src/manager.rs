@@ -5,6 +5,9 @@ use crate::postproc;
 use crate::rss::{self, RssFeedStatus, RssItem};
 use crate::scheduler::ScheduleTracker;
 use crate::telemetry::TelemetryHub;
+use crate::updater::{
+    install_staged_binary, perform_rollback, staged_binary_path, UpdateManager,
+};
 use crate::watcher;
 use crate::webhooks::WebhookDispatcher;
 use chrono::Utc;
@@ -40,6 +43,9 @@ use velonzb_core::sab_import::{self, SabImportOptions, SabImportReport};
 use velonzb_core::sfv;
 use velonzb_core::sorter;
 use velonzb_core::throttle::BandwidthLimiter;
+use velonzb_core::updater::{
+    managed_binary_path, UpdatePhase, UpdateStatus, UPDATE_RESTART_EXIT_CODE,
+};
 use velonzb_core::yenc;
 
 #[derive(Default)]
@@ -111,6 +117,7 @@ pub struct DownloadManager {
     speed_override_kbps: AtomicU64,
     server_usage_delta: Mutex<HashMap<String, ServerUsageDelta>>,
     low_disk_warned: AtomicBool,
+    updater: Arc<UpdateManager>,
 }
 
 impl DownloadManager {
@@ -180,6 +187,7 @@ impl DownloadManager {
             speed_override_kbps: AtomicU64::new(0),
             server_usage_delta: Mutex::new(HashMap::new()),
             low_disk_warned: AtomicBool::new(false),
+            updater: Arc::new(UpdateManager::new()),
         });
 
         if mgr.config.read().engine.prioritize_episodes_by_season_order {
@@ -453,6 +461,65 @@ impl DownloadManager {
             m4.dispatcher_loop().await;
         });
 
+        // 5. Background GitHub Release Checker & Optional Auto-Update on Idle
+        let m5 = Arc::clone(self);
+        tokio::spawn(async move {
+            // Brief startup delay so boot & initial queue hydration stay crisp
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(45)) => {}
+                _ = m5.shutdown_notify.notified() => return,
+            }
+            loop {
+                if m5.shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                let ucfg = m5.config.read().updates.clone();
+                if ucfg.check_enabled {
+                    let interval_secs = (ucfg.check_interval_hours.clamp(1, 168) as i64) * 3600;
+                    let due = m5
+                        .updater
+                        .last_checked_at()
+                        .map(|t| (Utc::now() - t).num_seconds() >= interval_secs)
+                        .unwrap_or(true);
+                    if due {
+                        let _ = m5.check_for_updates().await;
+                    }
+
+                    if ucfg.auto_update_on_idle && !m5.updater.is_in_progress() {
+                        let status = m5.update_status();
+                        let ready_asset = status
+                            .latest
+                            .as_ref()
+                            .map(|r| r.asset_url.is_some() && r.checksums_url.is_some())
+                            .unwrap_or(false);
+                        if status.self_update_supported
+                            && status.update_available
+                            && ready_asset
+                            && !m5.is_busy_for_update()
+                        {
+                            if let Some(ref latest) = status.latest {
+                                if !m5.updater.should_skip_auto_version(&latest.version) {
+                                    m5.telemetry.push_log(
+                                        "INFO",
+                                        "updater",
+                                        format!(
+                                            "Auto-update on idle: starting verified update to v{}",
+                                            latest.version
+                                        ),
+                                    );
+                                    let _ = m5.apply_update(true).await;
+                                }
+                            }
+                        }
+                    }
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    _ = m5.shutdown_notify.notified() => break,
+                }
+            }
+        });
+
         // Kick dispatcher once in case jobs survived restart
         self.work_notify.notify_one();
     }
@@ -470,6 +537,238 @@ impl DownloadManager {
 
     pub fn uptime_secs(&self) -> u64 {
         self.started_at.elapsed().as_secs()
+    }
+
+    pub fn update_status(&self) -> UpdateStatus {
+        let data_dir = self.config.read().paths.data_dir.clone();
+        self.updater.snapshot(&data_dir)
+    }
+
+    pub fn update_available_version(&self) -> Option<String> {
+        self.updater.update_available_version()
+    }
+
+    /// Returns `true` while downloads, direct-unpack, or post-processing are actively running.
+    pub fn is_busy_for_update(&self) -> bool {
+        if self.active_postprocs.load(Ordering::Relaxed) > 0
+            || self.direct_unpack.active_count() > 0
+        {
+            return true;
+        }
+        for entry in self.active_jobs.iter() {
+            let st = entry.value().job.lock().status;
+            if st == JobStatus::Downloading || st.is_postproc() {
+                return true;
+            }
+        }
+        if let Ok(jobs) = self.db.list_jobs() {
+            if jobs
+                .iter()
+                .any(|j| j.status == JobStatus::Downloading || j.status.is_postproc())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub async fn check_for_updates(&self) -> Result<UpdateStatus> {
+        let (ucfg, data_dir) = {
+            let g = self.config.read();
+            (g.updates.clone(), g.paths.data_dir.clone())
+        };
+        let status = self.updater.check(&ucfg, &data_dir).await?;
+        self.telemetry.broadcast(WsEvent::ConfigUpdated);
+        Ok(status)
+    }
+
+    pub fn cancel_pending_update(&self) -> UpdateStatus {
+        self.updater.request_cancel();
+        let data_dir = self.config.read().paths.data_dir.clone();
+        if let Some(mb) = managed_binary_path(&data_dir) {
+            let _ = std::fs::remove_file(staged_binary_path(&mb));
+        }
+        if self.updater.is_in_progress() {
+            self.updater.set_phase(
+                UpdatePhase::Idle,
+                0.0,
+                Some("Update cancelled".into()),
+                None,
+            );
+        }
+        self.telemetry.broadcast(WsEvent::ConfigUpdated);
+        self.update_status()
+    }
+
+    pub async fn apply_update(self: &Arc<Self>, wait_for_idle: bool) -> Result<UpdateStatus> {
+        let (ucfg, data_dir) = {
+            let g = self.config.read();
+            (g.updates.clone(), g.paths.data_dir.clone())
+        };
+        let Some(managed_bin) = managed_binary_path(&data_dir) else {
+            return Err(VeloError::Config(
+                "In-app self-update is only available inside the managed VeloNZB Docker container (v0.3.0+ entrypoint)."
+                    .into(),
+            ));
+        };
+
+        // Ensure we have release metadata
+        if self.updater.latest_release().is_none() {
+            let _ = self.updater.check(&ucfg, &data_dir).await?;
+        }
+        let release = self.updater.latest_release().ok_or_else(|| {
+            VeloError::Config("No release metadata available; run Check for Updates first".into())
+        })?;
+        if release.asset_url.is_none() || release.checksums_url.is_none() {
+            return Err(VeloError::Config(format!(
+                "Release {} does not include verified binary assets for {}/{} (GitHub Actions may still be publishing, or this release predates v0.3.0).",
+                release.tag,
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )));
+        }
+
+        if !self.updater.try_begin_operation() {
+            return Err(VeloError::Config("An update operation is already in progress".into()));
+        }
+        self.updater.clear_cancel();
+        self.updater.set_phase(
+            UpdatePhase::Downloading,
+            0.0,
+            Some(format!("Starting verified update to {}...", release.tag)),
+            Some(release.version.clone()),
+        );
+
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            let ver = release.version.clone();
+            let staged = match mgr.updater.download_and_verify(&release, &managed_bin).await {
+                Ok(p) => p,
+                Err(e) => {
+                    let msg = e.to_string();
+                    mgr.telemetry
+                        .push_log("ERROR", "updater", format!("Update to v{ver} failed: {msg}"));
+                    mgr.updater.set_error(msg, Some(ver));
+                    mgr.updater.end_operation();
+                    return;
+                }
+            };
+
+            if wait_for_idle && mgr.is_busy_for_update() {
+                mgr.updater.set_phase(
+                    UpdatePhase::WaitingForIdle,
+                    100.0,
+                    Some(format!(
+                        "Verified v{ver} — waiting for active downloads & post-processing to finish..."
+                    )),
+                    Some(ver.clone()),
+                );
+                mgr.telemetry.push_log(
+                    "INFO",
+                    "updater",
+                    format!("Verified v{ver}; waiting for active jobs to finish before restarting"),
+                );
+                while mgr.is_busy_for_update() {
+                    if mgr.updater.is_cancelled() || mgr.shutdown.load(Ordering::Relaxed) {
+                        let _ = std::fs::remove_file(&staged);
+                        mgr.updater.set_phase(
+                            UpdatePhase::Idle,
+                            0.0,
+                            Some("Update cancelled".into()),
+                            None,
+                        );
+                        mgr.updater.end_operation();
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+
+            if mgr.updater.is_cancelled() {
+                let _ = std::fs::remove_file(&staged);
+                mgr.updater.set_phase(
+                    UpdatePhase::Idle,
+                    0.0,
+                    Some("Update cancelled".into()),
+                    None,
+                );
+                mgr.updater.end_operation();
+                return;
+            }
+
+            mgr.updater.set_phase(
+                UpdatePhase::Installing,
+                100.0,
+                Some(format!("Installing verified v{ver} binary...")),
+                Some(ver.clone()),
+            );
+            if let Err(e) = install_staged_binary(&managed_bin, &staged) {
+                let _ = std::fs::remove_file(&staged);
+                let msg = format!("Failed installing binary: {e}");
+                mgr.telemetry.push_log("ERROR", "updater", msg.clone());
+                mgr.updater.set_error(msg, Some(ver));
+                mgr.updater.end_operation();
+                return;
+            }
+
+            mgr.updater.set_phase(
+                UpdatePhase::Restarting,
+                100.0,
+                Some(format!("Installed v{ver} — restarting VeloNZB...")),
+                Some(ver.clone()),
+            );
+            mgr.telemetry.push_log(
+                "INFO",
+                "updater",
+                format!("Installed verified v{ver}; restarting cleanly (exit {UPDATE_RESTART_EXIT_CODE})"),
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            mgr.shutdown().await;
+            std::process::exit(UPDATE_RESTART_EXIT_CODE);
+        });
+
+        Ok(self.update_status())
+    }
+
+    pub async fn rollback_update(self: &Arc<Self>) -> Result<UpdateStatus> {
+        let data_dir = self.config.read().paths.data_dir.clone();
+        let Some(managed_bin) = managed_binary_path(&data_dir) else {
+            return Err(VeloError::Config(
+                "Rollback is only available inside the managed VeloNZB Docker container".into(),
+            ));
+        };
+        if !self.updater.try_begin_operation() {
+            return Err(VeloError::Config("An update operation is already in progress".into()));
+        }
+
+        let target = match perform_rollback(&managed_bin) {
+            Ok(t) => t,
+            Err(e) => {
+                self.updater.end_operation();
+                return Err(e);
+            }
+        };
+
+        self.updater.set_phase(
+            UpdatePhase::Restarting,
+            100.0,
+            Some(format!("Rolled back to {target} — restarting VeloNZB...")),
+            None,
+        );
+        self.telemetry.push_log(
+            "WARN",
+            "updater",
+            format!("Rolled back binary to {target}; restarting cleanly (exit {UPDATE_RESTART_EXIT_CODE})"),
+        );
+
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            mgr.shutdown().await;
+            std::process::exit(UPDATE_RESTART_EXIT_CODE);
+        });
+
+        Ok(self.update_status())
     }
 
     pub fn telemetry(&self) -> &Arc<TelemetryHub> {

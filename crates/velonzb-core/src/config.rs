@@ -30,6 +30,7 @@ pub struct AppConfig {
     pub paths: PathsConfig,
     pub engine: EngineConfig,
     pub tools: ToolsConfig,
+    pub updates: UpdateConfig,
     pub servers: Vec<ServerConfig>,
     pub categories: Vec<CategoryConfig>,
     pub rules: Vec<RuleConfig>,
@@ -48,6 +49,7 @@ impl Default for AppConfig {
             paths: PathsConfig::default(),
             engine: EngineConfig::default(),
             tools: ToolsConfig::default(),
+            updates: UpdateConfig::default(),
             servers: Vec::new(),
             categories: default_categories(),
             rules: default_rules(),
@@ -444,6 +446,33 @@ impl Default for ToolsConfig {
             par2_memory_limit_mb: 1024,
             par2_threads: 0,
             par2_extra_args: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    /// Periodically check GitHub Releases for new VeloNZB versions
+    pub check_enabled: bool,
+    /// Interval between background checks in hours (1–168)
+    pub check_interval_hours: u32,
+    /// Include GitHub pre-releases (beta / RC)
+    pub include_prereleases: bool,
+    /// Automatically download, verify, and apply updates when queue & post-processing are idle
+    pub auto_update_on_idle: bool,
+    /// GitHub repository (`owner/repo`) to check for releases
+    pub github_repo: String,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            check_enabled: true,
+            check_interval_hours: 6,
+            include_prereleases: false,
+            auto_update_on_idle: false,
+            github_repo: crate::updater::DEFAULT_GITHUB_REPO.to_string(),
         }
     }
 }
