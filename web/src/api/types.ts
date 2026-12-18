@@ -65,6 +65,10 @@ export interface JobView {
   health_percent: number;
   files_total: number;
   files_completed: number;
+  par2_recovery_bytes?: number;
+  show_group?: string | null;
+  show_key?: string | null;
+  episode_tag?: string | null;
 }
 
 export interface JobFileRecord {
@@ -504,6 +508,7 @@ export interface AppConfig {
   schedules: ScheduleRuleConfig[];
   webhooks: WebhookConfig[];
   watched_folders: WatchedFolderConfig[];
+  instances: SiblingInstanceConfig[];
   ui: Partial<UiPreferences>;
 }
 
@@ -673,6 +678,39 @@ export interface UpdateConfig {
   include_prereleases: boolean;
   auto_update_on_idle: boolean;
   github_repo: string;
+}
+
+export interface SiblingInstanceConfig {
+  id: string;
+  name: string;
+  url: string;
+  web_url: string;
+  api_key: string;
+  enabled: boolean;
+}
+
+export interface InstanceLiveStatus {
+  id: string;
+  name: string;
+  url: string;
+  web_url: string;
+  online: boolean;
+  version: string | null;
+  tab_title: string | null;
+  speed_bps: number;
+  paused: boolean;
+  queue_count: number;
+  active_connections: number;
+  total_connections: number;
+  update_available: string | null;
+  error: string | null;
+}
+
+export interface InstanceActionResult {
+  id: string;
+  name: string;
+  ok: boolean;
+  message: string;
 }
 
 export interface ReleaseInfo {

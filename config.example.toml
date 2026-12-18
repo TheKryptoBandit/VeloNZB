@@ -114,6 +114,15 @@ include_prereleases = false
 auto_update_on_idle = false
 github_repo = "TheKryptoBandit/VeloNZB"
 
+# Optional linked sibling VeloNZB instances for the header Fleet Switcher & Update All
+# [[instances]]
+# id = "movies"
+# name = "VeloNZB Movies"
+# url = "http://velonzb-movies:8080"
+# web_url = "http://localhost:8282"
+# api_key = ""
+# enabled = true
+
 [[categories]]
 name = "default"
 dir = ""

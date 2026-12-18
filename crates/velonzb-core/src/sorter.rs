@@ -580,12 +580,28 @@ fn clean_title(raw: &str) -> String {
 pub struct EpisodeOrderKey {
     /// Normalized show title (lowercase, alphanumeric + single spaces) used to group episodes of the same series.
     pub show_key: String,
+    /// Human-readable show title preserving original casing for Queue group headers (e.g. `"Charmed"`).
+    pub display_title: String,
     /// Chronological watch-order tuple within the show:
     /// - Regular episodes (`S01E01`, `1x02`, `Season 1 Episode 2`, anime ep): `(0, season, 0, episode)`
     /// - Full season packs (`S01`, `Season 1`): `(0, season, 1, 0)` (after individual eps of same season, before next season)
     /// - Specials (`S00E01`, `0x01`, `S00` pack): `(1, 0, 0/1, episode)` (after regular seasons so S01E01 plays first)
     /// - Dated shows (`2026.05.14`): `(2, year, month, day)`
     pub sort_tuple: (u8, u32, u32, u32),
+}
+
+impl EpisodeOrderKey {
+    /// Returns a compact display badge such as `"S01E02"`, `"S01 Pack"`, `"S00E01"`, or `"2026-05-14"`.
+    pub fn episode_tag(&self) -> String {
+        match self.sort_tuple {
+            (0, s, 0, e) => format!("S{s:02}E{e:02}"),
+            (0, s, 1, _) => format!("S{s:02} Pack"),
+            (1, 0, 0, e) => format!("S00E{e:02}"),
+            (1, 0, 1, _) => "S00 Pack".to_string(),
+            (2, y, mo, d) => format!("{y:04}-{mo:02}-{d:02}"),
+            _ => String::new(),
+        }
+    }
 }
 
 /// Extracts a normalized show key and chronological season/episode sort tuple from a release name.
@@ -646,16 +662,25 @@ pub fn parse_episode_order_key(raw: &str) -> Option<EpisodeOrderKey> {
         }
     };
 
+    let make_key = |raw_prefix: &str, sort_tuple: (u8, u32, u32, u32)| -> Option<EpisodeOrderKey> {
+        let show_key = normalize_show_key(raw_prefix);
+        if show_key.is_empty() {
+            return None;
+        }
+        let display_title = format_display_show_title(raw_prefix, &show_key);
+        Some(EpisodeOrderKey {
+            show_key,
+            display_title,
+            sort_tuple,
+        })
+    };
+
     if let Some(cap) = re_sxxeyy.captures(stem) {
         let full = cap.get(0)?;
         let s: u32 = cap[1].parse().ok()?;
         let e: u32 = cap[2].parse().ok()?;
-        let show_key = normalize_show_key(&stem[..full.start()]);
-        if !show_key.is_empty() {
-            return Some(EpisodeOrderKey {
-                show_key,
-                sort_tuple: season_ep_tuple(s, e),
-            });
+        if let Some(k) = make_key(&stem[..full.start()], season_ep_tuple(s, e)) {
+            return Some(k);
         }
     }
 
@@ -664,12 +689,8 @@ pub fn parse_episode_order_key(raw: &str) -> Option<EpisodeOrderKey> {
         let s: u32 = cap[1].parse().ok()?;
         let e: u32 = cap[2].parse().ok()?;
         if s <= 50 {
-            let show_key = normalize_show_key(&stem[..full.start()]);
-            if !show_key.is_empty() {
-                return Some(EpisodeOrderKey {
-                    show_key,
-                    sort_tuple: season_ep_tuple(s, e),
-                });
+            if let Some(k) = make_key(&stem[..full.start()], season_ep_tuple(s, e)) {
+                return Some(k);
             }
         }
     }
@@ -678,36 +699,24 @@ pub fn parse_episode_order_key(raw: &str) -> Option<EpisodeOrderKey> {
         let full = cap.get(0)?;
         let s: u32 = cap[1].parse().ok()?;
         let e: u32 = cap[2].parse().ok()?;
-        let show_key = normalize_show_key(&stem[..full.start()]);
-        if !show_key.is_empty() {
-            return Some(EpisodeOrderKey {
-                show_key,
-                sort_tuple: season_ep_tuple(s, e),
-            });
+        if let Some(k) = make_key(&stem[..full.start()], season_ep_tuple(s, e)) {
+            return Some(k);
         }
     }
 
     if let Some(cap) = re_season_s.captures(stem) {
         let full = cap.get(0)?;
         let s: u32 = cap[1].parse().ok()?;
-        let show_key = normalize_show_key(&stem[..full.start()]);
-        if !show_key.is_empty() {
-            return Some(EpisodeOrderKey {
-                show_key,
-                sort_tuple: season_pack_tuple(s),
-            });
+        if let Some(k) = make_key(&stem[..full.start()], season_pack_tuple(s)) {
+            return Some(k);
         }
     }
 
     if let Some(cap) = re_season_word.captures(stem) {
         let full = cap.get(0)?;
         let s: u32 = cap[1].parse().ok()?;
-        let show_key = normalize_show_key(&stem[..full.start()]);
-        if !show_key.is_empty() {
-            return Some(EpisodeOrderKey {
-                show_key,
-                sort_tuple: season_pack_tuple(s),
-            });
+        if let Some(k) = make_key(&stem[..full.start()], season_pack_tuple(s)) {
+            return Some(k);
         }
     }
 
@@ -716,12 +725,8 @@ pub fn parse_episode_order_key(raw: &str) -> Option<EpisodeOrderKey> {
         let y: u32 = cap[1].parse().ok()?;
         let mo: u32 = cap[2].parse().ok()?;
         let d: u32 = cap[3].parse().ok()?;
-        let show_key = normalize_show_key(&stem[..full.start()]);
-        if !show_key.is_empty() {
-            return Some(EpisodeOrderKey {
-                show_key,
-                sort_tuple: (2, y, mo, d),
-            });
+        if let Some(k) = make_key(&stem[..full.start()], (2, y, mo, d)) {
+            return Some(k);
         }
     }
 
@@ -730,12 +735,8 @@ pub fn parse_episode_order_key(raw: &str) -> Option<EpisodeOrderKey> {
         let ep_str = cap.get(1).or_else(|| cap.get(2))?.as_str();
         let e: u32 = ep_str.parse().ok()?;
         if !(1900..=2099).contains(&e) {
-            let show_key = normalize_show_key(&stem[..full.start()]);
-            if !show_key.is_empty() {
-                return Some(EpisodeOrderKey {
-                    show_key,
-                    sort_tuple: season_ep_tuple(1, e),
-                });
+            if let Some(k) = make_key(&stem[..full.start()], season_ep_tuple(1, e)) {
+                return Some(k);
             }
         }
     }
@@ -743,12 +744,8 @@ pub fn parse_episode_order_key(raw: &str) -> Option<EpisodeOrderKey> {
     if let Some(cap) = re_anime_dash.captures(stem) {
         let e: u32 = cap[2].parse().ok()?;
         if !(1900..=2099).contains(&e) {
-            let show_key = normalize_show_key(&cap[1]);
-            if !show_key.is_empty() {
-                return Some(EpisodeOrderKey {
-                    show_key,
-                    sort_tuple: season_ep_tuple(1, e),
-                });
+            if let Some(k) = make_key(&cap[1], season_ep_tuple(1, e)) {
+                return Some(k);
             }
         }
     }
@@ -810,6 +807,39 @@ where
         }
     }
     out
+}
+
+fn format_display_show_title(raw_title: &str, fallback_key: &str) -> String {
+    static RE_LEADING_TAG: OnceLock<Regex> = OnceLock::new();
+    let re_leading = RE_LEADING_TAG
+        .get_or_init(|| Regex::new(r"^\s*(?:\[[^\]]+\]|\([^)]+\))\s*").unwrap());
+    let mut s = raw_title.trim();
+    while let Some(m) = re_leading.find(s) {
+        let next = s[m.end()..].trim();
+        if next.is_empty() {
+            break;
+        }
+        s = next;
+    }
+    let cleaned = clean_title(s);
+    let mut words: Vec<&str> = cleaned.split_whitespace().collect();
+    if words.len() >= 2 {
+        if let Some(last) = words.last() {
+            let stripped = last.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']'));
+            if stripped.len() == 4
+                && stripped.chars().all(|c| c.is_ascii_digit())
+                && (stripped.starts_with("19") || stripped.starts_with("20"))
+            {
+                words.pop();
+            }
+        }
+    }
+    let out = words.join(" ");
+    if out.is_empty() {
+        fallback_key.to_string()
+    } else {
+        out
+    }
 }
 
 fn normalize_show_key(raw_title: &str) -> String {

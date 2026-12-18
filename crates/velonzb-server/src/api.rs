@@ -1,4 +1,5 @@
 use crate::auth_util::{self, SESSION_COOKIE_NAME};
+use crate::fleet;
 use axum::extract::{Multipart, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -11,8 +12,8 @@ use std::sync::Arc;
 use velonzb_core::auth;
 use velonzb_core::config::{
     generate_api_key, AppConfig, CategoryConfig, EngineConfig, HttpConfig, PathsConfig,
-    RssFeedConfig, ScheduleRuleConfig, ServerConfig, ToolsConfig, UpdateConfig,
-    WatchedFolderConfig, WebhookConfig,
+    RssFeedConfig, ScheduleRuleConfig, ServerConfig, SiblingInstanceConfig, ToolsConfig,
+    UpdateConfig, WatchedFolderConfig, WebhookConfig,
 };
 use velonzb_core::error::VeloError;
 use velonzb_core::models::AddNzbOptions;
@@ -101,6 +102,12 @@ pub fn build_api_router(mgr: Arc<DownloadManager>) -> Router<Arc<DownloadManager
         .route("/webhooks/{id}/test", post(webhooks_test))
         // Watched folders
         .route("/watched-folders", get(watched_get).put(watched_put))
+        // Linked sibling instances (fleet switcher)
+        .route("/instances", get(instances_get).put(instances_put))
+        .route("/instances/status", get(instances_status))
+        .route("/instances/test", post(instances_test))
+        .route("/instances/check-updates", post(instances_check_updates))
+        .route("/instances/update-all", post(instances_update_all))
         // Config & UI prefs
         .route("/config", get(config_get).patch(config_patch))
         .route("/config/rotate-keys", post(config_rotate_keys))
@@ -362,8 +369,27 @@ async fn system_logs(
     Json(mgr.recent_logs(q.limit.unwrap_or(200).min(2000)))
 }
 
-async fn system_telemetry(State(mgr): State<Arc<DownloadManager>>) -> impl IntoResponse {
-    Json(mgr.telemetry_history())
+#[derive(Deserialize)]
+struct TelemetryQuery {
+    latest: Option<String>,
+}
+
+async fn system_telemetry(
+    State(mgr): State<Arc<DownloadManager>>,
+    Query(q): Query<TelemetryQuery>,
+) -> impl IntoResponse {
+    let hist = mgr.telemetry_history();
+    let only_latest = q
+        .latest
+        .as_deref()
+        .map(|v| matches!(v, "1" | "true" | "True" | "yes"))
+        .unwrap_or(false);
+    if only_latest {
+        let one = hist.into_iter().last().into_iter().collect::<Vec<_>>();
+        Json(one)
+    } else {
+        Json(hist)
+    }
 }
 
 #[derive(Deserialize)]
@@ -1280,6 +1306,73 @@ async fn watched_put(
         Ok(cfg) => (StatusCode::OK, Json(json!(cfg.watched_folders))),
         Err(e) => err_resp(e),
     }
+}
+
+async fn instances_get(State(mgr): State<Arc<DownloadManager>>) -> impl IntoResponse {
+    Json(mgr.config_snapshot().redacted().instances)
+}
+
+async fn instances_put(
+    State(mgr): State<Arc<DownloadManager>>,
+    Json(mut instances): Json<Vec<SiblingInstanceConfig>>,
+) -> impl IntoResponse {
+    match mgr.update_config(|c| {
+        for inst in &mut instances {
+            if inst.id.trim().is_empty() {
+                inst.id = uuid::Uuid::new_v4().to_string();
+            }
+            // Preserve existing secret API key if caller sent the redacted placeholder
+            if inst.api_key == "••••••••" {
+                if let Some(ex) = c.instances.iter().find(|x| x.id == inst.id) {
+                    inst.api_key = ex.api_key.clone();
+                } else {
+                    inst.api_key.clear();
+                }
+            }
+            inst.url = inst.url.trim().trim_end_matches('/').to_string();
+            inst.web_url = inst.web_url.trim().trim_end_matches('/').to_string();
+        }
+        c.instances = instances;
+        Ok(())
+    }) {
+        Ok(cfg) => (StatusCode::OK, Json(json!(cfg.redacted().instances))),
+        Err(e) => err_resp(e),
+    }
+}
+
+async fn instances_status(State(mgr): State<Arc<DownloadManager>>) -> impl IntoResponse {
+    Json(fleet::fleet_status(&mgr).await)
+}
+
+async fn instances_test(
+    State(mgr): State<Arc<DownloadManager>>,
+    Json(mut inst): Json<SiblingInstanceConfig>,
+) -> impl IntoResponse {
+    if inst.api_key == "••••••••" {
+        if let Some(ex) = mgr
+            .config_snapshot()
+            .instances
+            .into_iter()
+            .find(|x| x.id == inst.id)
+        {
+            inst.api_key = ex.api_key;
+        } else {
+            inst.api_key.clear();
+        }
+    }
+    Json(fleet::probe_instance(&inst).await)
+}
+
+async fn instances_check_updates(State(mgr): State<Arc<DownloadManager>>) -> impl IntoResponse {
+    Json(fleet::fleet_check_updates(&mgr).await)
+}
+
+async fn instances_update_all(
+    State(mgr): State<Arc<DownloadManager>>,
+    body: Option<Json<ApplyUpdateBody>>,
+) -> impl IntoResponse {
+    let wait_for_idle = body.map(|b| b.0.wait_for_idle).unwrap_or(true);
+    Json(fleet::fleet_update_all(&mgr, wait_for_idle).await)
 }
 
 async fn config_get(State(mgr): State<Arc<DownloadManager>>) -> impl IntoResponse {

@@ -535,13 +535,21 @@ impl Database {
         Ok(out)
     }
 
-    pub fn job_file_counts(&self, job_id: &str) -> Result<(usize, usize)> {
+    pub fn job_file_counts(&self, job_id: &str) -> Result<(usize, usize, u64)> {
         let conn = self.conn.lock();
         conn.query_row(
-            "SELECT COUNT(1), COALESCE(SUM(CASE WHEN completed = 1 THEN 1 ELSE 0 END), 0)
+            "SELECT COUNT(1),
+                    COALESCE(SUM(CASE WHEN completed = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN kind = 'par2_volume' OR (kind = 'par2_index' AND total_bytes >= 524288) THEN total_bytes ELSE 0 END), 0)
              FROM job_files WHERE job_id = ?1",
             params![job_id],
-            |r| Ok((r.get::<_, i64>(0)? as usize, r.get::<_, i64>(1)? as usize)),
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as usize,
+                    r.get::<_, i64>(1)? as usize,
+                    r.get::<_, i64>(2)? as u64,
+                ))
+            },
         )
         .map_err(|e| VeloError::Database(e.to_string()))
     }

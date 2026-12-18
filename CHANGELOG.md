@@ -5,6 +5,14 @@ All notable changes to **VeloNZB** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-18
+
+### Added
+- **Unified Multi-Instance Fleet Switcher (`Settings → Instances` + Header Switcher):** Link sibling VeloNZB containers (e.g. `velonzb-tv` and `velonzb-movies`) via server-side proxied `[[instances]]` config with redacted API keys, inline connection testing, combined live speed & queue totals in the header, 1-click instance switching, **Check All Updates**, and **Update All Instances** (`/api/v1/instances/*`).
+- **Collapsible Show Groups in Queue:** New **`Group Shows`** toggle in the Queue toolbar collapses queued episodes of the same TV/anime show into expandable group cards (`Charmed · 12 episodes · S01E01 → S02E05`) with aggregate progress bars and 1-click **Move Show to Top**, **Pause/Resume Show**, and **Delete Show** actions, plus crisp `S01E01` episode pills on individual rows.
+- **Async Streaming Cross-Drive Move & Separate Move Pool:** Offloaded Stage 4 moves and Media Sorter moves onto `spawn_blocking` under a dedicated `move_sem` I/O pool (releasing the CPU-heavy PAR2/unpack `postproc_sem` worker immediately before cross-drive copies), using 4 MiB buffered atomic `.velotmp → rename` streaming writes with live `%`, `GiB`, and `MB/s` progress updates on Queue cards.
+- **Live PAR2 Recovery Margin Meter:** Queue rows now display real-time PAR2 headroom (`PAR2: 12.4 MiB / 180.0 MiB` with a color-coded green/amber/red margin bar) whenever a downloading job encounters missing articles.
+
 ## [0.3.0] - 2026-12-18
 
 ### Added

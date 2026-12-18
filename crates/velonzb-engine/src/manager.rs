@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use velonzb_core::archive_probe;
 use velonzb_core::codec;
 use velonzb_core::config::{
@@ -110,6 +110,7 @@ pub struct DownloadManager {
     server_connect_backoff: DashMap<String, Instant>,
     server_limit_logged: DashMap<String, Instant>,
     postproc_sem: Arc<Semaphore>,
+    move_sem: Arc<Semaphore>,
     active_postprocs: AtomicUsize,
     rss_status: DashMap<String, RssFeedStatus>,
     rss_last_poll: DashMap<String, Instant>,
@@ -150,6 +151,7 @@ impl DownloadManager {
             config.engine.direct_unpack_threads,
         ));
         let postproc_sem = Arc::new(Semaphore::new(config.engine.postproc_threads.max(1)));
+        let move_sem = Arc::new(Semaphore::new(2));
 
         let http_client = Client::builder()
             .timeout(Duration::from_secs(30))
@@ -180,6 +182,7 @@ impl DownloadManager {
             server_connect_backoff: DashMap::new(),
             server_limit_logged: DashMap::new(),
             postproc_sem,
+            move_sem,
             active_postprocs: AtomicUsize::new(0),
             rss_status: DashMap::new(),
             rss_last_poll: DashMap::new(),
@@ -2264,12 +2267,39 @@ impl DownloadManager {
             let lost = job.missing_bytes as f64;
             ((1.0 - (lost / job.total_bytes as f64)) * 100.0).clamp(0.0, 100.0) as f32
         };
-        let (files_total, files_completed) = if let Some(rt) = self.active_jobs.get(&job.id) {
-            let total = rt.files.len();
-            let done = rt.files.iter().filter(|e| e.value().completed).count();
-            (total, done)
-        } else {
-            self.db.job_file_counts(&job.id).unwrap_or((0, 0))
+        let (files_total, files_completed, par2_recovery_bytes) =
+            if let Some(rt) = self.active_jobs.get(&job.id) {
+                let total = rt.files.len();
+                let mut done = 0usize;
+                let mut par2_bytes = 0u64;
+                for e in rt.files.iter() {
+                    let f = e.value();
+                    if f.completed {
+                        done += 1;
+                    }
+                    if f.kind == FileKind::Par2Volume
+                        || (f.kind == FileKind::Par2Index && f.total_bytes >= 512 * 1024)
+                    {
+                        par2_bytes = par2_bytes.saturating_add(f.total_bytes);
+                    }
+                }
+                (total, done, par2_bytes)
+            } else {
+                self.db.job_file_counts(&job.id).unwrap_or((0, 0, job.par2_held_bytes))
+            };
+
+        let ep_key =
+            sorter::extract_job_episode_key(&job.name, &job.original_name, &job.nzb_filename);
+        let (show_group, show_key, episode_tag) = match ep_key {
+            Some(k) => {
+                let tag = k.episode_tag();
+                (
+                    Some(k.display_title),
+                    Some(k.show_key),
+                    if tag.is_empty() { None } else { Some(tag) },
+                )
+            }
+            None => (None, None, None),
         };
 
         JobView {
@@ -2280,6 +2310,10 @@ impl DownloadManager {
             health_percent,
             files_total,
             files_completed,
+            par2_recovery_bytes,
+            show_group,
+            show_key,
+            episode_tag,
         }
     }
 
@@ -3143,11 +3177,11 @@ impl DownloadManager {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
 
-        let Ok(_permit) = Arc::clone(&self.postproc_sem).acquire_owned().await else {
+        let Ok(permit) = Arc::clone(&self.postproc_sem).acquire_owned().await else {
             return;
         };
         self.active_postprocs.fetch_add(1, Ordering::Relaxed);
-        let result = self.run_postproc_inner(&rt).await;
+        let result = self.run_postproc_inner(&rt, Some(permit)).await;
         self.active_postprocs.fetch_sub(1, Ordering::Relaxed);
 
         match result {
@@ -3220,7 +3254,11 @@ impl DownloadManager {
         }
     }
 
-    async fn run_postproc_inner(&self, rt: &Arc<ActiveJobRuntime>) -> PostProcOutcome {
+    async fn run_postproc_inner(
+        self: &Arc<Self>,
+        rt: &Arc<ActiveJobRuntime>,
+        mut postproc_permit: Option<OwnedSemaphorePermit>,
+    ) -> PostProcOutcome {
         if rt.cancelled.load(Ordering::Relaxed) {
             return PostProcOutcome::Cancelled;
         }
@@ -3756,20 +3794,38 @@ impl DownloadManager {
             return PostProcOutcome::Failed(reason);
         }
 
-        // Stage 4: Optional Media Sorter template rename/move OR standard category folder move
-        self.set_job_stage(rt, JobStatus::Moving, "Moving to destination folder", 50.0);
+        // Stage 4: Optional Media Sorter template rename/move OR streaming cross-drive move.
+        // Release the CPU-heavy PAR2/unpack worker permit BEFORE acquiring a separate I/O move permit
+        // so the next completed episode can verify & unpack on SSD/NVMe while a large movie copies to HDD.
+        drop(postproc_permit.take());
+        let Ok(_move_permit) = Arc::clone(&self.move_sem).acquire_owned().await else {
+            return PostProcOutcome::Cancelled;
+        };
+        self.set_job_stage(rt, JobStatus::Moving, "Moving to destination folder", 0.0);
         let base_dest = if let Some(ref ov) = job_snap.output_dir_override {
             PathBuf::from(ov)
         } else {
             cfg.resolve_category_dir(&job_snap.category)
         };
-        let final_dir = if let Some((sorter_name, moved_pairs)) = sorter::apply_sorters_to_directory(
-            &cfg.sorters,
-            &inc_dir,
-            &base_dest,
-            &job_snap.name,
-            &job_snap.category,
-        ) {
+        let sorters_cfg = cfg.sorters.clone();
+        let inc_for_sort = inc_dir.clone();
+        let base_for_sort = base_dest.clone();
+        let name_for_sort = job_snap.name.clone();
+        let cat_for_sort = job_snap.category.clone();
+        let sorted_res = tokio::task::spawn_blocking(move || {
+            sorter::apply_sorters_to_directory(
+                &sorters_cfg,
+                &inc_for_sort,
+                &base_for_sort,
+                &name_for_sort,
+                &cat_for_sort,
+            )
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let final_dir = if let Some((sorter_name, moved_pairs)) = sorted_res {
             for (old_f, new_rel) in &moved_pairs {
                 self.push_stage_log(
                     rt,
@@ -3778,7 +3834,8 @@ impl DownloadManager {
                     None,
                 );
             }
-            let _ = std::fs::remove_dir_all(&inc_dir);
+            let inc_rm = inc_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&inc_rm)).await;
             // Point final_path at the sorted first file's parent directory (or base_dest)
             moved_pairs
                 .first()
@@ -3790,19 +3847,95 @@ impl DownloadManager {
             } else {
                 base_dest
             };
-            if let Err(e) = postproc::move_directory_contents(&inc_dir, &target) {
-                return PostProcOutcome::Failed(format!(
-                    "Failed moving output to {}: {e}",
-                    target.display()
-                ));
+            let src_mv = inc_dir.clone();
+            let dst_mv = target.clone();
+            let rt_mv = Arc::clone(rt);
+            let mgr_mv = Arc::clone(self);
+            let move_res = tokio::task::spawn_blocking(move || {
+                let mut last_bcast = Instant::now() - Duration::from_secs(1);
+                postproc::move_directory_contents_with_progress(
+                    &src_mv,
+                    &dst_mv,
+                    |copied, total, bps| {
+                        let pct = if total > 0 {
+                            ((copied as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
+                        } else {
+                            100.0
+                        };
+                        let mb_s = bps as f64 / (1024.0 * 1024.0);
+                        let msg = if total >= 1024 * 1024 * 1024 {
+                            format!(
+                                "Moving across drives ({pct:.0}% · {:.2}/{:.2} GiB · {mb_s:.0} MB/s)",
+                                copied as f64 / (1024.0 * 1024.0 * 1024.0),
+                                total as f64 / (1024.0 * 1024.0 * 1024.0),
+                            )
+                        } else {
+                            format!(
+                                "Moving across drives ({pct:.0}% · {:.0}/{:.0} MiB · {mb_s:.0} MB/s)",
+                                copied as f64 / (1024.0 * 1024.0),
+                                total as f64 / (1024.0 * 1024.0),
+                            )
+                        };
+                        let snap = {
+                            let mut jg = rt_mv.job.lock();
+                            jg.stage_progress = pct;
+                            jg.stage_message = Some(msg);
+                            if last_bcast.elapsed() >= Duration::from_millis(500) {
+                                last_bcast = Instant::now();
+                                Some(jg.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(s) = snap {
+                            mgr_mv
+                                .telemetry
+                                .broadcast(WsEvent::JobUpdated(mgr_mv.to_job_view(s)));
+                        }
+                    },
+                )
+            })
+            .await;
+
+            match move_res {
+                Ok(Ok(stats)) => {
+                    if stats.cross_device && stats.copied_bytes > 0 {
+                        let mb_s = if stats.elapsed_secs > 0.001 {
+                            (stats.copied_bytes as f64 / stats.elapsed_secs) / (1024.0 * 1024.0)
+                        } else {
+                            0.0
+                        };
+                        self.push_stage_log(
+                            rt,
+                            "move",
+                            format!(
+                                "Moved {:.2} GiB across drives in {:.1}s ({mb_s:.0} MB/s)",
+                                stats.copied_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                                stats.elapsed_secs
+                            ),
+                            Some(stats.elapsed_secs),
+                        );
+                    }
+                }
+                Ok(Err(e)) => {
+                    return PostProcOutcome::Failed(format!(
+                        "Failed moving output to {}: {e}",
+                        target.display()
+                    ));
+                }
+                Err(e) => {
+                    return PostProcOutcome::Failed(format!("Move worker panicked: {e}"));
+                }
             }
             target
         };
-        postproc::apply_posix_permissions(
-            &final_dir,
-            cfg.engine.posix_file_mode.as_deref(),
-            cfg.engine.posix_dir_mode.as_deref(),
-        );
+        let chmod_dir = final_dir.clone();
+        let fmode = cfg.engine.posix_file_mode.clone();
+        let dmode = cfg.engine.posix_dir_mode.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            postproc::apply_posix_permissions(&chmod_dir, fmode.as_deref(), dmode.as_deref());
+        })
+        .await;
 
         // Stage 5: Optional custom post-processing script
         if let Some(ref script_name) = job_snap.script {

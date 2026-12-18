@@ -1256,41 +1256,177 @@ fn cleanup_recursive(dir: &Path, exts: &[String], rm_samples: bool, max_sample_b
     }
 }
 
-/// Moves a directory atomically when on the same mount, falling back to recursive copy+remove across mounts/volumes.
+/// Summary returned by [`move_directory_contents_with_progress`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MoveStats {
+    pub copied_bytes: u64,
+    pub cross_device: bool,
+    pub elapsed_secs: f64,
+}
+
+/// Moves a directory atomically when on the same mount, falling back to a 4 MiB buffered
+/// atomic `.velotmp` streaming copy+rename across mounts/volumes with live progress callbacks.
 pub fn move_directory_contents(src: &Path, dst: &Path) -> Result<()> {
+    move_directory_contents_with_progress(src, dst, |_, _, _| {})?;
+    Ok(())
+}
+
+/// Same as [`move_directory_contents`] while streaming `(copied_bytes, total_bytes, bps)`
+/// progress updates during cross-device copies.
+pub fn move_directory_contents_with_progress<F>(
+    src: &Path,
+    dst: &Path,
+    mut on_progress: F,
+) -> Result<MoveStats>
+where
+    F: FnMut(u64, u64, u64),
+{
+    let started = std::time::Instant::now();
     if src == dst {
-        return Ok(());
+        return Ok(MoveStats::default());
     }
     if !dst.exists() {
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
         if std::fs::rename(src, dst).is_ok() {
-            return Ok(());
+            return Ok(MoveStats {
+                copied_bytes: 0,
+                cross_device: false,
+                elapsed_secs: started.elapsed().as_secs_f64(),
+            });
         }
     }
+
     std::fs::create_dir_all(dst)?;
-    copy_dir_recursive(src, dst)?;
+    let mut entries: Vec<(PathBuf, PathBuf, bool, u64)> = Vec::new();
+    let mut total_bytes = 0u64;
+    collect_move_entries(src, dst, &mut entries, &mut total_bytes)?;
+
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let mut copied_so_far = 0u64;
+    let mut cross_device = false;
+    let mut last_emit = std::time::Instant::now();
+
+    for (sp, dp, is_dir, fsize) in entries {
+        if is_dir {
+            std::fs::create_dir_all(&dp)?;
+            continue;
+        }
+        if let Some(parent) = dp.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if std::fs::rename(&sp, &dp).is_ok() {
+            copied_so_far = copied_so_far.saturating_add(fsize);
+            continue;
+        }
+
+        cross_device = true;
+        stream_copy_file_atomic(
+            &sp,
+            &dp,
+            &mut buf,
+            &mut copied_so_far,
+            total_bytes,
+            started,
+            &mut last_emit,
+            &mut on_progress,
+        )?;
+        let _ = std::fs::remove_file(&sp);
+    }
+
+    let elapsed = started.elapsed().as_secs_f64();
+    if cross_device && total_bytes > 0 {
+        let bps = if elapsed > 0.001 {
+            (copied_so_far as f64 / elapsed) as u64
+        } else {
+            copied_so_far
+        };
+        on_progress(copied_so_far, total_bytes, bps);
+    }
     let _ = std::fs::remove_dir_all(src);
-    Ok(())
+    Ok(MoveStats {
+        copied_bytes: if cross_device { copied_so_far } else { 0 },
+        cross_device,
+        elapsed_secs: elapsed,
+    })
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
+fn collect_move_entries(
+    src: &Path,
+    dst: &Path,
+    out: &mut Vec<(PathBuf, PathBuf, bool, u64)>,
+    total_bytes: &mut u64,
+) -> std::io::Result<()> {
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let sp = entry.path();
         let dp = dst.join(entry.file_name());
-        if sp.is_dir() {
-            copy_dir_recursive(&sp, &dp)?;
+        let meta = entry.metadata()?;
+        if meta.is_dir() {
+            out.push((sp.clone(), dp.clone(), true, 0));
+            collect_move_entries(&sp, &dp, out, total_bytes)?;
         } else {
-            if std::fs::rename(&sp, &dp).is_err() {
-                std::fs::copy(&sp, &dp)?;
-                let _ = std::fs::remove_file(&sp);
-            }
+            let len = meta.len();
+            *total_bytes = total_bytes.saturating_add(len);
+            out.push((sp, dp, false, len));
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_copy_file_atomic<F>(
+    src: &Path,
+    dst: &Path,
+    buf: &mut [u8],
+    copied_so_far: &mut u64,
+    total_bytes: u64,
+    started: std::time::Instant,
+    last_emit: &mut std::time::Instant,
+    on_progress: &mut F,
+) -> std::io::Result<()>
+where
+    F: FnMut(u64, u64, u64),
+{
+    use std::io::{Read, Write};
+
+    let fname = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp_dst = dst.with_file_name(format!(".{fname}.velotmp"));
+
+    let res = (|| -> std::io::Result<()> {
+        let mut reader = std::fs::File::open(src)?;
+        let mut writer = std::fs::File::create(&tmp_dst)?;
+        loop {
+            let n = reader.read(buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
+            *copied_so_far = copied_so_far.saturating_add(n as u64);
+            if last_emit.elapsed() >= std::time::Duration::from_millis(200) {
+                let secs = started.elapsed().as_secs_f64().max(0.001);
+                let bps = (*copied_so_far as f64 / secs) as u64;
+                on_progress(*copied_so_far, total_bytes, bps);
+                *last_emit = std::time::Instant::now();
+            }
+        }
+        writer.flush()?;
+        drop(writer);
+        if dst.exists() {
+            let _ = std::fs::remove_file(dst);
+        }
+        std::fs::rename(&tmp_dst, dst)?;
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp_dst);
+    }
+    res
 }
 
 /// Runs a custom user post-processing script with SABnzbd-compatible positional args and env vars.
@@ -1618,5 +1754,45 @@ mod tests {
 
         // Download-only (pp_option < 2) bypasses validation
         assert!(validate_postproc_output(obf.path(), "tv", 0).is_ok());
+    }
+
+    #[test]
+    fn streams_atomic_copy_and_moves_nested_directories_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(src.join("Subs")).unwrap();
+        let payload = vec![0xABu8; 512 * 1024];
+        std::fs::write(src.join("episode.mkv"), &payload).unwrap();
+        std::fs::write(src.join("Subs").join("en.srt"), b"1\n00:00:01,000 --> 00:00:02,000\nHi\n")
+            .unwrap();
+
+        // Exercise stream_copy_file_atomic directly (simulating EXDEV cross-device fallback)
+        let atomic_dst = tmp.path().join("copied.mkv");
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut copied = 0u64;
+        let started = std::time::Instant::now();
+        let mut last_emit = started;
+        stream_copy_file_atomic(
+            &src.join("episode.mkv"),
+            &atomic_dst,
+            &mut buf,
+            &mut copied,
+            payload.len() as u64,
+            started,
+            &mut last_emit,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(copied, payload.len() as u64);
+        assert_eq!(std::fs::read(&atomic_dst).unwrap(), payload);
+        assert!(!tmp.path().join(".copied.mkv.velotmp").exists());
+
+        // Exercise full directory move into pre-existing destination
+        std::fs::create_dir_all(&dst).unwrap();
+        move_directory_contents_with_progress(&src, &dst, |_, _, _| {}).unwrap();
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(dst.join("episode.mkv")).unwrap(), payload);
+        assert!(dst.join("Subs").join("en.srt").exists());
     }
 }

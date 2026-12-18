@@ -39,6 +39,7 @@ pub struct AppConfig {
     pub schedules: Vec<ScheduleRuleConfig>,
     pub webhooks: Vec<WebhookConfig>,
     pub watched_folders: Vec<WatchedFolderConfig>,
+    pub instances: Vec<SiblingInstanceConfig>,
     pub ui: serde_json::Value,
 }
 
@@ -58,6 +59,7 @@ impl Default for AppConfig {
             schedules: Vec::new(),
             webhooks: Vec::new(),
             watched_folders: Vec::new(),
+            instances: Vec::new(),
             ui: default_ui_preferences(),
         }
     }
@@ -167,6 +169,11 @@ impl AppConfig {
         }
         if !copy.http.auth_password_hash.is_empty() {
             copy.http.auth_password_hash = "••••••••".to_string();
+        }
+        for inst in &mut copy.instances {
+            if !inst.api_key.is_empty() {
+                inst.api_key = "••••••••".to_string();
+            }
         }
         copy
     }
@@ -473,6 +480,33 @@ impl Default for UpdateConfig {
             include_prereleases: false,
             auto_update_on_idle: false,
             github_repo: crate::updater::DEFAULT_GITHUB_REPO.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SiblingInstanceConfig {
+    pub id: String,
+    pub name: String,
+    /// Backend-reachable base URL (e.g. `http://velonzb-movies:8080` or `http://192.168.1.50:8282`)
+    pub url: String,
+    /// Optional browser URL opened when clicking Switch (defaults to `url` if empty)
+    pub web_url: String,
+    /// Optional API key if target instance requires authentication
+    pub api_key: String,
+    pub enabled: bool,
+}
+
+impl Default for SiblingInstanceConfig {
+    fn default() -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "VeloNZB Instance".to_string(),
+            url: String::new(),
+            web_url: String::new(),
+            api_key: String::new(),
+            enabled: true,
         }
     }
 }

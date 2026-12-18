@@ -1,5 +1,6 @@
 mod api;
 mod auth_util;
+mod fleet;
 mod metrics;
 mod sab_api;
 mod static_ui;
@@ -745,6 +746,46 @@ mod tests {
         let patched_cfg = read_json(r).await;
         assert_eq!(patched_cfg["updates"]["auto_update_on_idle"], true);
         assert_eq!(patched_cfg["updates"]["check_interval_hours"], 12);
+
+        // Linked sibling instances CRUD + secret redaction + live status empty check
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/instances")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"[{"id":"sib-1","name":"Movies","url":"http://127.0.0.1:9","web_url":"http://localhost:8282","api_key":"topsecretkey","enabled":true}]"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let insts = read_json(r).await;
+        assert_eq!(insts[0]["name"], "Movies");
+        assert_eq!(insts[0]["api_key"], "••••••••");
+
+        // Saving back redacted placeholder preserves the real API key on disk
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/instances")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"[{"id":"sib-1","name":"Movies 4K","url":"http://127.0.0.1:9","web_url":"http://localhost:8282","api_key":"••••••••","enabled":true}]"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let reloaded_inst = AppConfig::load_or_create(&cfg_path).unwrap();
+        assert_eq!(reloaded_inst.instances[0].api_key, "topsecretkey");
+        assert_eq!(reloaded_inst.instances[0].name, "Movies 4K");
 
         let _ = mgr.update_config(|c| {
             c.http.require_auth_for_ui = true;

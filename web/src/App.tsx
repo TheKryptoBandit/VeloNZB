@@ -26,6 +26,7 @@ import type {
   AuthStatus,
   CategoryConfig,
   HistoryRecord,
+  InstanceLiveStatus,
   JobView,
   LogEntry,
   PageId,
@@ -36,6 +37,7 @@ import type {
 } from './api/types';
 import { AddNzbModal } from './components/AddNzbModal';
 import { CommandPalette } from './components/CommandPalette';
+import { InstanceSwitcher } from './components/InstanceSwitcher';
 import { LogDrawer } from './components/LogDrawer';
 import { PasswordPromptHost, type PasswordPromptItem } from './components/PasswordPromptHost';
 import { RenameTabModal } from './components/RenameTabModal';
@@ -104,6 +106,7 @@ export const App: React.FC = () => {
   const [categories, setCategories] = useState<CategoryConfig[]>([]);
   const [scripts, setScripts] = useState<string[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [siblings, setSiblings] = useState<InstanceLiveStatus[]>([]);
 
   const [addOpen, setAddOpen] = useState(false);
   const [droppedFiles, setDroppedFiles] = useState<File[]>([]);
@@ -178,7 +181,7 @@ export const App: React.FC = () => {
           return;
         }
       }
-      const [info, th, q, hist, srv, cats, sc, lg, remoteUi] = await Promise.all([
+      const [info, th, q, hist, srv, cats, sc, lg, remoteUi, sibStatus] = await Promise.all([
         api.systemInfo(),
         api.systemTelemetry(),
         api.getQueue(),
@@ -188,6 +191,7 @@ export const App: React.FC = () => {
         api.systemScripts(),
         api.systemLogs(250),
         api.getUi(),
+        api.getInstancesStatus().catch(() => [] as InstanceLiveStatus[]),
       ]);
       setAuthNeeded(false);
       setSysInfo(info);
@@ -202,6 +206,7 @@ export const App: React.FC = () => {
       setCategories(cats);
       setScripts(sc);
       setLogs(lg);
+      setSiblings(sibStatus);
       if (remoteUi && Object.keys(remoteUi).length > 0) {
         const merged = mergeUiPrefs(remoteUi);
         setPrefs(merged);
@@ -215,19 +220,30 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const refreshFleet = useCallback(async () => {
+    try {
+      const st = await api.getInstancesStatus();
+      setSiblings(st);
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
   const refreshMeta = useCallback(async () => {
     try {
       const shouldSyncUi =
         !pendingUiSaveRef.current && Date.now() - lastLocalUiSaveRef.current > 1500;
-      const [cats, sc, info, remoteUi] = await Promise.all([
+      const [cats, sc, info, remoteUi, sibStatus] = await Promise.all([
         api.getCategories(),
         api.systemScripts(),
         api.systemInfo(),
         shouldSyncUi ? api.getUi().catch(() => null) : Promise.resolve(null),
+        api.getInstancesStatus().catch(() => null),
       ]);
       setCategories(cats);
       setScripts(sc);
       setSysInfo(info);
+      if (sibStatus) setSiblings(sibStatus);
       if (remoteUi && Object.keys(remoteUi).length > 0 && !pendingUiSaveRef.current) {
         const merged = mergeUiPrefs(remoteUi);
         setPrefs(merged);
@@ -288,6 +304,16 @@ export const App: React.FC = () => {
   useEffect(() => {
     hydrate();
   }, [hydrate]);
+
+  // Periodically refresh linked sibling instance speeds & queue counts when fleet is configured
+  const hasSiblings = siblings.length > 0;
+  useEffect(() => {
+    if (authNeeded || !hasSiblings) return;
+    const id = window.setInterval(() => {
+      refreshFleet();
+    }, 10000);
+    return () => window.clearInterval(id);
+  }, [authNeeded, hasSiblings, refreshFleet]);
 
   // Resilient WebSocket telemetry stream
   useEffect(() => {
@@ -691,7 +717,7 @@ export const App: React.FC = () => {
               {effectiveTitle}
             </span>
             <span className="text-[10px] font-mono opacity-55 shrink-0">
-              v{sysInfo?.version || '0.3.0'}
+              v{sysInfo?.version || '0.4.0'}
             </span>
             <button
               type="button"
@@ -868,6 +894,22 @@ export const App: React.FC = () => {
               <span>Quick Actions...</span>
               <kbd className="ml-2 font-mono text-[10px] opacity-60">Ctrl K</kbd>
             </button>
+            <InstanceSwitcher
+              currentName={effectiveTitle}
+              currentVersion={sysInfo?.version || '0.4.0'}
+              currentSpeedBps={speedBps}
+              currentPaused={paused}
+              currentQueueCount={queue.length}
+              currentUpdateAvailable={sysInfo?.update_available ?? null}
+              siblings={siblings}
+              speedUnit={prefs.speedUnit}
+              onRefreshFleet={refreshFleet}
+              onManageInstances={() => {
+                setSettingsTab('instances');
+                setPage('settings');
+              }}
+              onToast={toast}
+            />
           </div>
 
           <div className="flex items-center gap-2">

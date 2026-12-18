@@ -4,6 +4,8 @@ import type {
   CategoryConfig,
   ExternalToolStatus,
   HistoryRecord,
+  InstanceActionResult,
+  InstanceLiveStatus,
   JobFileRecord,
   JobView,
   LogEntry,
@@ -19,6 +21,7 @@ import type {
   ServerConfig,
   ServerRuntimeStats,
   ServerTestResult,
+  SiblingInstanceConfig,
   SorterConfig,
   SorterPreviewResult,
   SystemInfo,
@@ -270,6 +273,20 @@ export const api = {
   getWatched: () => req<WatchedFolderConfig[]>('/watched-folders'),
   saveWatched: (folders: WatchedFolderConfig[]) =>
     req<WatchedFolderConfig[]>('/watched-folders', { method: 'PUT', body: JSON.stringify(folders) }),
+
+  getInstances: () => req<SiblingInstanceConfig[]>('/instances'),
+  saveInstances: (instances: SiblingInstanceConfig[]) =>
+    req<SiblingInstanceConfig[]>('/instances', { method: 'PUT', body: JSON.stringify(instances) }),
+  getInstancesStatus: () => req<InstanceLiveStatus[]>('/instances/status'),
+  testInstance: (inst: SiblingInstanceConfig) =>
+    req<InstanceLiveStatus>('/instances/test', { method: 'POST', body: JSON.stringify(inst) }),
+  fleetCheckUpdates: () =>
+    req<InstanceActionResult[]>('/instances/check-updates', { method: 'POST' }),
+  fleetUpdateAll: (waitForIdle = true) =>
+    req<InstanceActionResult[]>('/instances/update-all', {
+      method: 'POST',
+      body: JSON.stringify({ wait_for_idle: waitForIdle }),
+    }),
 
   getConfig: () => req<AppConfig>('/config'),
   patchConfig: (

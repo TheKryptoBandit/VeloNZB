@@ -9,6 +9,7 @@ import {
   Folder,
   Gauge,
   KeyRound,
+  Network,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -24,13 +25,23 @@ import type {
   AppConfig,
   CategoryConfig,
   ExternalToolStatus,
+  InstanceLiveStatus,
   SabImportReport,
+  SiblingInstanceConfig,
   UpdateStatus,
   YencBenchmarkResult,
 } from '../api/types';
 import { formatBytes, formatRelativeTime } from '../utils/format';
 
-export type SettingsTab = 'engine' | 'paths' | 'categories' | 'tools' | 'api' | 'updates' | 'bench';
+export type SettingsTab =
+  | 'engine'
+  | 'paths'
+  | 'categories'
+  | 'tools'
+  | 'api'
+  | 'instances'
+  | 'updates'
+  | 'bench';
 
 interface Props {
   initialTab?: SettingsTab;
@@ -46,6 +57,10 @@ export const Settings: React.FC<Props> = ({ initialTab, onConfigSaved, onToast }
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [waitForIdle, setWaitForIdle] = useState(true);
+  const [instanceTestResults, setInstanceTestResults] = useState<
+    Record<string, InstanceLiveStatus>
+  >({});
+  const [testingInstanceId, setTestingInstanceId] = useState<string | null>(null);
   const [benchBusy, setBenchBusy] = useState(false);
   const [benchMb, setBenchMb] = useState(64);
   const [benchRes, setBenchRes] = useState<{
@@ -162,7 +177,7 @@ export const Settings: React.FC<Props> = ({ initialTab, onConfigSaved, onToast }
             Live-reloaded TOML configuration, SIMD yEnc tuning, categories, external tools, and *arr SABnzbd API
           </p>
         </div>
-        {tab !== 'categories' && tab !== 'bench' && (
+        {tab !== 'categories' && tab !== 'instances' && tab !== 'bench' && (
           <button onClick={savePatch} className="velo-btn velo-btn-primary">
             <Save className="h-4 w-4" /> Save Settings
           </button>
@@ -176,6 +191,7 @@ export const Settings: React.FC<Props> = ({ initialTab, onConfigSaved, onToast }
           ['categories', 'Categories', Tags],
           ['tools', 'External Tools', Wrench],
           ['api', 'API & *arr Apps', KeyRound],
+          ['instances', 'Instances', Network],
           ['updates', 'Updates', CircleArrowUp],
           ['bench', 'Benchmark & Backup', Gauge],
         ] as const).map(([id, label, Icon]) => (
@@ -1116,6 +1132,204 @@ export const Settings: React.FC<Props> = ({ initialTab, onConfigSaved, onToast }
         </div>
       )}
 
+      {tab === 'instances' && (
+        <div className="space-y-4 text-xs">
+          <div className="velo-card p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold">Linked VeloNZB Instances (Fleet Switcher)</h2>
+                <p style={{ color: 'var(--velo-muted)' }}>
+                  Link sibling containers (such as <span className="font-mono">velonzb-tv</span> and{' '}
+                  <span className="font-mono">velonzb-movies</span>) to view combined speed and queue
+                  counts in the header, switch in 1 click, and trigger Update All Instances.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next: SiblingInstanceConfig = {
+                      id: `inst-${Date.now()}`,
+                      name: 'VeloNZB Movies',
+                      url: 'http://velonzb-movies:8080',
+                      web_url: '',
+                      api_key: '',
+                      enabled: true,
+                    };
+                    setCfg({ ...cfg, instances: [...(cfg.instances || []), next] });
+                  }}
+                  className="velo-btn"
+                >
+                  <Plus className="h-3.5 w-3.5" /> Add Instance
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const saved = await api.saveInstances(cfg.instances || []);
+                      setCfg({ ...cfg, instances: saved });
+                      onConfigSaved();
+                      onToast('success', `Saved ${saved.length} linked instance(s)`);
+                    } catch (e) {
+                      onToast('error', e instanceof Error ? e.message : 'Failed saving instances');
+                    }
+                  }}
+                  className="velo-btn velo-btn-primary"
+                >
+                  <Save className="h-3.5 w-3.5" /> Save Instances
+                </button>
+              </div>
+            </div>
+
+            <div className="velo-elevated p-3 text-[11px] space-y-1" style={{ color: 'var(--velo-muted)' }}>
+              <div>
+                <strong>API URL (server-side):</strong> Reachable from this container — e.g.{' '}
+                <code className="font-mono">http://velonzb-movies:8080</code> (same Docker network) or{' '}
+                <code className="font-mono">http://host.docker.internal:8282</code> (cross-stack Docker Desktop).
+              </div>
+              <div>
+                <strong>Browser URL (optional):</strong> Link opened when clicking <em>Open</em> in the header switcher — e.g.{' '}
+                <code className="font-mono">http://192.168.1.50:8282</code> or{' '}
+                <code className="font-mono">http://localhost:8282</code> (defaults to API URL if blank).
+              </div>
+            </div>
+
+            {(cfg.instances || []).length === 0 ? (
+              <div className="velo-elevated p-8 text-center" style={{ color: 'var(--velo-muted)' }}>
+                No linked sibling instances yet. Click <strong>Add Instance</strong> to connect another
+                VeloNZB container.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {(cfg.instances || []).map((inst, idx) => {
+                  const testRes = instanceTestResults[inst.id];
+                  const updateInst = (patch: Partial<SiblingInstanceConfig>) => {
+                    const copy = [...(cfg.instances || [])];
+                    copy[idx] = { ...copy[idx], ...patch };
+                    setCfg({ ...cfg, instances: copy });
+                  };
+                  return (
+                    <div
+                      key={inst.id}
+                      className="velo-elevated p-4 space-y-3 border"
+                      style={{ borderColor: 'var(--velo-border)' }}
+                    >
+                      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
+                        <label className="flex flex-col gap-1">
+                          <span style={{ color: 'var(--velo-muted)' }}>Display Name</span>
+                          <input
+                            className="velo-input"
+                            placeholder="VeloNZB Movies"
+                            value={inst.name}
+                            onChange={(e) => updateInst({ name: e.target.value })}
+                          />
+                        </label>
+                        <label className="flex flex-col gap-1">
+                          <span style={{ color: 'var(--velo-muted)' }}>API URL (server-side)</span>
+                          <input
+                            className="velo-input font-mono"
+                            placeholder="http://velonzb-movies:8080"
+                            value={inst.url}
+                            onChange={(e) => updateInst({ url: e.target.value })}
+                          />
+                        </label>
+                        <label className="flex flex-col gap-1">
+                          <span style={{ color: 'var(--velo-muted)' }}>Browser URL (optional)</span>
+                          <input
+                            className="velo-input font-mono"
+                            placeholder="http://localhost:8282"
+                            value={inst.web_url}
+                            onChange={(e) => updateInst({ web_url: e.target.value })}
+                          />
+                        </label>
+                        <label className="flex flex-col gap-1">
+                          <span style={{ color: 'var(--velo-muted)' }}>API Key (if auth enabled)</span>
+                          <input
+                            type="password"
+                            className="velo-input font-mono"
+                            placeholder="Optional"
+                            value={inst.api_key}
+                            onChange={(e) => updateInst({ api_key: e.target.value })}
+                          />
+                        </label>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-3">
+                          <label className="flex items-center gap-1.5 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={inst.enabled}
+                              onChange={(e) => updateInst({ enabled: e.target.checked })}
+                            />
+                            <span>Enabled</span>
+                          </label>
+                          {testRes && (
+                            <span
+                              className={`text-[11px] font-medium ${
+                                testRes.online ? 'text-emerald-400' : 'text-rose-400'
+                              }`}
+                            >
+                              {testRes.online
+                                ? `Online · ${testRes.tab_title || testRes.name} v${testRes.version ?? '?'} · ${testRes.queue_count} queued`
+                                : testRes.error || 'Offline'}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={testingInstanceId === inst.id || !inst.url.trim()}
+                            onClick={async () => {
+                              setTestingInstanceId(inst.id);
+                              try {
+                                const res = await api.testInstance(inst);
+                                setInstanceTestResults((prev) => ({ ...prev, [inst.id]: res }));
+                                if (res.online) {
+                                  onToast(
+                                    'success',
+                                    `Connected to ${res.tab_title || inst.name} (v${res.version ?? '?'})`,
+                                  );
+                                } else {
+                                  onToast('error', res.error || 'Connection failed');
+                                }
+                              } catch (e) {
+                                onToast('error', e instanceof Error ? e.message : 'Test failed');
+                              } finally {
+                                setTestingInstanceId(null);
+                              }
+                            }}
+                            className="velo-btn !py-1 !px-2.5 !text-[11px]"
+                          >
+                            <RefreshCw
+                              className={`h-3 w-3 ${testingInstanceId === inst.id ? 'animate-spin' : ''}`}
+                            />
+                            Test Connection
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCfg({
+                                ...cfg,
+                                instances: (cfg.instances || []).filter((_, i) => i !== idx),
+                              });
+                            }}
+                            className="velo-btn velo-btn-danger !py-1 !px-2 !text-[11px]"
+                            title="Remove instance"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {tab === 'updates' && (
         <div className="space-y-4 text-xs">
           <div className="velo-card p-5 space-y-4">
@@ -1127,7 +1341,7 @@ export const Settings: React.FC<Props> = ({ initialTab, onConfigSaved, onToast }
                     className="velo-badge !text-[10px] font-mono"
                     style={{ backgroundColor: 'var(--velo-elevated)', color: 'var(--velo-accent)' }}
                   >
-                    v{updateStatus?.current_version ?? '0.3.0'}
+                    v{updateStatus?.current_version ?? '0.4.0'}
                   </span>
                   {updateStatus?.running_override ? (
                     <span className="velo-badge !text-[10px] bg-cyan-500/15 text-cyan-300">

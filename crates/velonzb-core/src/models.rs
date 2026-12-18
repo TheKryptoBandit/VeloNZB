@@ -197,6 +197,14 @@ pub struct JobView {
     pub health_percent: f32,
     pub files_total: usize,
     pub files_completed: usize,
+    #[serde(default)]
+    pub par2_recovery_bytes: u64,
+    #[serde(default)]
+    pub show_group: Option<String>,
+    #[serde(default)]
+    pub show_key: Option<String>,
+    #[serde(default)]
+    pub episode_tag: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -537,4 +545,30 @@ pub enum WebhookProvider {
     Slack,
     Gotify,
     Pushover,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstanceLiveStatus {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub web_url: String,
+    pub online: bool,
+    pub version: Option<String>,
+    pub tab_title: Option<String>,
+    pub speed_bps: u64,
+    pub paused: bool,
+    pub queue_count: usize,
+    pub active_connections: usize,
+    pub total_connections: usize,
+    pub update_available: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstanceActionResult {
+    pub id: String,
+    pub name: String,
+    pub ok: bool,
+    pub message: String,
 }
