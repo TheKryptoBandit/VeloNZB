@@ -54,6 +54,7 @@ pub fn build_api_router(mgr: Arc<DownloadManager>) -> Router<Arc<DownloadManager
         .route("/queue/postproc/resume", post(postproc_resume))
         .route("/queue/reorder", post(queue_reorder))
         .route("/queue/sort", post(queue_sort))
+        .route("/queue/season-order", post(queue_set_season_order))
         .route("/queue/speedlimit", post(queue_speedlimit))
         .route("/queue/{id}", get(queue_get).patch(queue_patch).delete(queue_delete))
         .route("/queue/{id}/pause", post(queue_pause_one))
@@ -325,6 +326,7 @@ async fn system_info(State(mgr): State<Arc<DownloadManager>>) -> impl IntoRespon
         "pause_remaining_secs": mgr.pause_remaining_secs(),
         "postproc_paused": mgr.is_postproc_paused(),
         "speed_limit_kbps": mgr.current_speed_limit_kbps(),
+        "prioritize_episodes_by_season_order": cfg.engine.prioritize_episodes_by_season_order,
         "totals": {
             "day_bytes": day,
             "week_bytes": week,
@@ -386,6 +388,10 @@ async fn system_benchmark(
 }
 
 async fn queue_list(State(mgr): State<Arc<DownloadManager>>) -> impl IntoResponse {
+    let season_order = mgr
+        .config_snapshot()
+        .engine
+        .prioritize_episodes_by_season_order;
     match mgr.list_queue_views() {
         Ok(list) => (
             StatusCode::OK,
@@ -393,7 +399,8 @@ async fn queue_list(State(mgr): State<Arc<DownloadManager>>) -> impl IntoRespons
                 "jobs": list,
                 "paused": mgr.is_paused(),
                 "pause_remaining_secs": mgr.pause_remaining_secs(),
-                "postproc_paused": mgr.is_postproc_paused()
+                "postproc_paused": mgr.is_postproc_paused(),
+                "prioritize_episodes_by_season_order": season_order
             })),
         ),
         Err(e) => err_resp(e),
@@ -578,6 +585,30 @@ async fn queue_sort(
 ) -> impl IntoResponse {
     match mgr.sort_queue(&body.sort, body.desc) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SeasonOrderBody {
+    enabled: bool,
+}
+
+async fn queue_set_season_order(
+    State(mgr): State<Arc<DownloadManager>>,
+    Json(body): Json<SeasonOrderBody>,
+) -> impl IntoResponse {
+    match mgr.update_config(|c| {
+        c.engine.prioritize_episodes_by_season_order = body.enabled;
+        Ok(())
+    }) {
+        Ok(cfg) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "enabled": cfg.engine.prioritize_episodes_by_season_order
+            })),
+        ),
         Err(e) => err_resp(e),
     }
 }

@@ -670,7 +670,43 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(read_json(r).await["tab_title"], "VeloNZB 4K");
+        let info_res = read_json(r).await;
+        assert_eq!(info_res["tab_title"], "VeloNZB 4K");
+        assert_eq!(info_res["prioritize_episodes_by_season_order"], false);
+
+        // Toggle episode season-order prioritization via REST API and verify persistence + sort endpoint
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/queue/season-order")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"enabled":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(read_json(r).await["enabled"], true);
+
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/queue/sort")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"sort":"episode","desc":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(read_json(r).await["ok"], true);
+
+        let reloaded = AppConfig::load_or_create(&cfg_path).unwrap();
+        assert!(reloaded.engine.prioritize_episodes_by_season_order);
 
         let _ = mgr.update_config(|c| {
             c.http.require_auth_for_ui = true;

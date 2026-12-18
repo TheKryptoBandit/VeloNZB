@@ -242,10 +242,47 @@ export const App: React.FC = () => {
     try {
       const q = await api.getQueue();
       setQueue(q.jobs);
+      if (typeof q.prioritize_episodes_by_season_order === 'boolean') {
+        const enabled = q.prioritize_episodes_by_season_order;
+        setSysInfo((prev) =>
+          prev && prev.prioritize_episodes_by_season_order !== enabled
+            ? { ...prev, prioritize_episodes_by_season_order: enabled }
+            : prev,
+        );
+      }
     } catch {
       // ignore
     }
   }, []);
+
+  const toggleSeasonOrder = useCallback(async () => {
+    const next = !(sysInfo?.prioritize_episodes_by_season_order ?? false);
+    try {
+      await api.setSeasonOrder(next);
+      setSysInfo((prev) =>
+        prev ? { ...prev, prioritize_episodes_by_season_order: next } : prev,
+      );
+      await refreshQueue();
+      toast(
+        'info',
+        next
+          ? 'Season Order ON — prioritizing earlier episodes (S01E01 → S01E02) per show'
+          : 'Season Order OFF — using standard queue order',
+      );
+    } catch (e) {
+      toast('error', e instanceof Error ? e.message : 'Failed updating season order');
+    }
+  }, [sysInfo?.prioritize_episodes_by_season_order, refreshQueue, toast]);
+
+  const sortByEpisode = useCallback(async () => {
+    try {
+      await api.sortQueue('episode', false);
+      await refreshQueue();
+      toast('info', 'Sorted queue by season & episode order (S01E01 → ...)');
+    } catch (e) {
+      toast('error', e instanceof Error ? e.message : 'Failed sorting queue');
+    }
+  }, [refreshQueue, toast]);
 
   useEffect(() => {
     hydrate();
@@ -623,6 +660,7 @@ export const App: React.FC = () => {
   }
 
   const paused = telemetry?.paused ?? sysInfo?.paused ?? false;
+  const seasonOrder = sysInfo?.prioritize_episodes_by_season_order ?? false;
   const speedBps = telemetry?.speed_bps ?? 0;
   const isTopNav = prefs.sidebarStyle === 'top';
   const isRail = prefs.sidebarStyle === 'rail';
@@ -652,7 +690,7 @@ export const App: React.FC = () => {
               {effectiveTitle}
             </span>
             <span className="text-[10px] font-mono opacity-55 shrink-0">
-              v{sysInfo?.version || '0.1.4'}
+              v{sysInfo?.version || '0.2.0'}
             </span>
             <button
               type="button"
@@ -932,11 +970,13 @@ export const App: React.FC = () => {
               queue={queue}
               paused={paused}
               postprocPaused={telemetry?.postproc_paused ?? false}
+              seasonOrder={seasonOrder}
               speedLimitKbps={telemetry?.speed_limit_kbps ?? 0}
               categories={categories}
               scripts={scripts}
               speedUnit={prefs.speedUnit}
               onOpenAdd={() => setAddOpen(true)}
+              onToggleSeasonOrder={toggleSeasonOrder}
               onRefresh={refreshQueue}
               onToast={toast}
             />
@@ -1002,10 +1042,13 @@ export const App: React.FC = () => {
       <CommandPalette
         open={paletteOpen}
         paused={paused}
+        seasonOrder={seasonOrder}
         onClose={() => setPaletteOpen(false)}
         onNavigate={setPage}
         onOpenAdd={() => setAddOpen(true)}
         onTogglePause={() => (paused ? api.resumeAll() : api.pauseAll())}
+        onToggleSeasonOrder={toggleSeasonOrder}
+        onSortByEpisode={sortByEpisode}
         onToggleLogs={() => setLogsOpen((v) => !v)}
         onRenameTab={() => setRenameOpen(true)}
         onSetSpeed={(kbps) =>

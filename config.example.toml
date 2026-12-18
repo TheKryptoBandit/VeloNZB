@@ -81,6 +81,9 @@ routing_strategy = "smart_score"
 history_retention_days = 90
 # Keep history rows in VeloNZB UI (as archived) when *arr apps call SABnzbd mode=history&name=delete
 preserve_history_on_arr_delete = true
+# Automatically group queued TV/anime episodes by show and prioritize earlier seasons/episodes
+# (S01E01 -> S01E02 -> S02E01), preempting later in-progress episodes cleanly
+prioritize_episodes_by_season_order = false
 duplicate_detection = true
 cleanup_extensions = [".par2", ".sfv", ".srr", ".srs", ".nzb"]
 unwanted_extensions = ["exe", "bat", "cmd", "scr", "vbs"]

@@ -576,6 +576,279 @@ fn clean_title(raw: &str) -> String {
     collapse_whitespace(trimmed)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpisodeOrderKey {
+    /// Normalized show title (lowercase, alphanumeric + single spaces) used to group episodes of the same series.
+    pub show_key: String,
+    /// Chronological watch-order tuple within the show:
+    /// - Regular episodes (`S01E01`, `1x02`, `Season 1 Episode 2`, anime ep): `(0, season, 0, episode)`
+    /// - Full season packs (`S01`, `Season 1`): `(0, season, 1, 0)` (after individual eps of same season, before next season)
+    /// - Specials (`S00E01`, `0x01`, `S00` pack): `(1, 0, 0/1, episode)` (after regular seasons so S01E01 plays first)
+    /// - Dated shows (`2026.05.14`): `(2, year, month, day)`
+    pub sort_tuple: (u8, u32, u32, u32),
+}
+
+/// Extracts a normalized show key and chronological season/episode sort tuple from a release name.
+/// Returns `None` for movies, obfuscated hashes, or releases without detectable episode/season info.
+pub fn parse_episode_order_key(raw: &str) -> Option<EpisodeOrderKey> {
+    static RE_SXXEYY: OnceLock<Regex> = OnceLock::new();
+    static RE_NXNN: OnceLock<Regex> = OnceLock::new();
+    static RE_SEASON_EP: OnceLock<Regex> = OnceLock::new();
+    static RE_SEASON_S: OnceLock<Regex> = OnceLock::new();
+    static RE_SEASON_WORD: OnceLock<Regex> = OnceLock::new();
+    static RE_DATE: OnceLock<Regex> = OnceLock::new();
+    static RE_EP_TAG: OnceLock<Regex> = OnceLock::new();
+    static RE_ANIME_DASH: OnceLock<Regex> = OnceLock::new();
+
+    let re_sxxeyy = RE_SXXEYY.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[.\s_\-\[\(])S(\d{1,3})[.\s_\-]?E(\d{1,4})(?:[.\s_\-]?E?\d{1,4})*(?:$|[.\s_\-\]\)\+])").unwrap()
+    });
+    let re_nxnn = RE_NXNN.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[.\s_\-\[\(])(\d{1,2})x(\d{2,3})(?:$|[.\s_\-\]\)])").unwrap()
+    });
+    let re_season_ep = RE_SEASON_EP.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[.\s_\-\[\(])Season[.\s_\-]+(\d{1,3})[.\s_\-]+(?:Episode|Ep\.?)[.\s_\-]*(\d{1,4})(?:$|[.\s_\-\]\)])").unwrap()
+    });
+    let re_season_s = RE_SEASON_S.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[.\s_\-\[\(])S(\d{1,3})(?:[.\s_\-]+(?:COMPLETE|FULL|PACK|PROPER|REPACK|1080p|2160p|720p|480p|576p|4K|UHD|WEB|BluRay|Blu-Ray|HDTV|DVDRip|BDRip|REMUX|MULTi|NF|AMZN|DSNP|HMAX|ATVP|iT|GERMAN|FRENCH|DUTCH|ENGLISH|x264|x265|H\.?264|H\.?265|HEVC|DDP|AAC|AC3|DTS|FLAC|S\d{1,3})|$)").unwrap()
+    });
+    let re_season_word = RE_SEASON_WORD.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[.\s_\-\[\(])Season[.\s_\-]+(\d{1,3})(?:$|[.\s_\-\]\)])").unwrap()
+    });
+    let re_date = RE_DATE.get_or_init(|| {
+        Regex::new(r"(?:^|[.\s_\-\[\(])((?:19|20)\d{2})[._\-](0[1-9]|1[0-2])[._\-](0[1-9]|[12]\d|3[01])(?:$|[.\s_\-\]\)])").unwrap()
+    });
+    let re_ep_tag = RE_EP_TAG.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[.\s_\-\[\(])(?:EP[.\s_\-]?(\d{1,4})|E(\d{2,4}))(?:v\d)?(?:$|[.\s_\-\]\)])").unwrap()
+    });
+    let re_anime_dash = RE_ANIME_DASH.get_or_init(|| {
+        Regex::new(r"(?i)^\s*(?:\[[^\]]+\]\s*)+(.+?)\s+-\s+(\d{1,4})(?:v\d)?(?:\s*[\(\[]|\s+(?:1080p|720p|2160p|480p|WEB|BluRay|HEVC|x264|x265|END)\b|$)").unwrap()
+    });
+
+    let mut stem = raw.trim();
+    if stem.len() > 3 && stem[stem.len() - 3..].eq_ignore_ascii_case(".gz") {
+        stem = &stem[..stem.len() - 3];
+    }
+    stem = strip_media_ext(stem);
+
+    let season_ep_tuple = |season: u32, episode: u32| {
+        if season == 0 {
+            (1, 0, 0, episode)
+        } else {
+            (0, season, 0, episode)
+        }
+    };
+    let season_pack_tuple = |season: u32| {
+        if season == 0 {
+            (1, 0, 1, 0)
+        } else {
+            (0, season, 1, 0)
+        }
+    };
+
+    if let Some(cap) = re_sxxeyy.captures(stem) {
+        let full = cap.get(0)?;
+        let s: u32 = cap[1].parse().ok()?;
+        let e: u32 = cap[2].parse().ok()?;
+        let show_key = normalize_show_key(&stem[..full.start()]);
+        if !show_key.is_empty() {
+            return Some(EpisodeOrderKey {
+                show_key,
+                sort_tuple: season_ep_tuple(s, e),
+            });
+        }
+    }
+
+    if let Some(cap) = re_nxnn.captures(stem) {
+        let full = cap.get(0)?;
+        let s: u32 = cap[1].parse().ok()?;
+        let e: u32 = cap[2].parse().ok()?;
+        if s <= 50 {
+            let show_key = normalize_show_key(&stem[..full.start()]);
+            if !show_key.is_empty() {
+                return Some(EpisodeOrderKey {
+                    show_key,
+                    sort_tuple: season_ep_tuple(s, e),
+                });
+            }
+        }
+    }
+
+    if let Some(cap) = re_season_ep.captures(stem) {
+        let full = cap.get(0)?;
+        let s: u32 = cap[1].parse().ok()?;
+        let e: u32 = cap[2].parse().ok()?;
+        let show_key = normalize_show_key(&stem[..full.start()]);
+        if !show_key.is_empty() {
+            return Some(EpisodeOrderKey {
+                show_key,
+                sort_tuple: season_ep_tuple(s, e),
+            });
+        }
+    }
+
+    if let Some(cap) = re_season_s.captures(stem) {
+        let full = cap.get(0)?;
+        let s: u32 = cap[1].parse().ok()?;
+        let show_key = normalize_show_key(&stem[..full.start()]);
+        if !show_key.is_empty() {
+            return Some(EpisodeOrderKey {
+                show_key,
+                sort_tuple: season_pack_tuple(s),
+            });
+        }
+    }
+
+    if let Some(cap) = re_season_word.captures(stem) {
+        let full = cap.get(0)?;
+        let s: u32 = cap[1].parse().ok()?;
+        let show_key = normalize_show_key(&stem[..full.start()]);
+        if !show_key.is_empty() {
+            return Some(EpisodeOrderKey {
+                show_key,
+                sort_tuple: season_pack_tuple(s),
+            });
+        }
+    }
+
+    if let Some(cap) = re_date.captures(stem) {
+        let full = cap.get(0)?;
+        let y: u32 = cap[1].parse().ok()?;
+        let mo: u32 = cap[2].parse().ok()?;
+        let d: u32 = cap[3].parse().ok()?;
+        let show_key = normalize_show_key(&stem[..full.start()]);
+        if !show_key.is_empty() {
+            return Some(EpisodeOrderKey {
+                show_key,
+                sort_tuple: (2, y, mo, d),
+            });
+        }
+    }
+
+    if let Some(cap) = re_ep_tag.captures(stem) {
+        let full = cap.get(0)?;
+        let ep_str = cap.get(1).or_else(|| cap.get(2))?.as_str();
+        let e: u32 = ep_str.parse().ok()?;
+        if !(1900..=2099).contains(&e) {
+            let show_key = normalize_show_key(&stem[..full.start()]);
+            if !show_key.is_empty() {
+                return Some(EpisodeOrderKey {
+                    show_key,
+                    sort_tuple: season_ep_tuple(1, e),
+                });
+            }
+        }
+    }
+
+    if let Some(cap) = re_anime_dash.captures(stem) {
+        let e: u32 = cap[2].parse().ok()?;
+        if !(1900..=2099).contains(&e) {
+            let show_key = normalize_show_key(&cap[1]);
+            if !show_key.is_empty() {
+                return Some(EpisodeOrderKey {
+                    show_key,
+                    sort_tuple: season_ep_tuple(1, e),
+                });
+            }
+        }
+    }
+
+    None
+}
+
+/// Checks `name`, `original_name`, and `nzb_filename` in order to locate an episode key.
+pub fn extract_job_episode_key(
+    name: &str,
+    original_name: &str,
+    nzb_filename: &str,
+) -> Option<EpisodeOrderKey> {
+    parse_episode_order_key(name)
+        .or_else(|| parse_episode_order_key(original_name))
+        .or_else(|| parse_episode_order_key(nzb_filename))
+}
+
+/// Returns reordered indices `0..len` grouping episodic items by normalized show title at each
+/// show's earliest queue slot, sorting episodes chronologically (`S01E01 -> S01E02 -> S02E01`,
+/// with `S00` specials after regular seasons), while leaving movies and non-episodic items untouched.
+pub fn sort_indices_by_season_order<F>(len: usize, key_fn: F, descending: bool) -> Vec<usize>
+where
+    F: Fn(usize) -> Option<EpisodeOrderKey>,
+{
+    let keys: Vec<Option<EpisodeOrderKey>> = (0..len).map(&key_fn).collect();
+    let mut show_groups: std::collections::HashMap<String, Vec<(usize, (u8, u32, u32, u32))>> =
+        std::collections::HashMap::new();
+    for (idx, maybe_key) in keys.iter().enumerate() {
+        if let Some(k) = maybe_key {
+            show_groups
+                .entry(k.show_key.clone())
+                .or_default()
+                .push((idx, k.sort_tuple));
+        }
+    }
+    for group in show_groups.values_mut() {
+        group.sort_by(|a, b| {
+            let ord = a.1.cmp(&b.1);
+            let ord = if descending { ord.reverse() } else { ord };
+            ord.then_with(|| a.0.cmp(&b.0))
+        });
+    }
+
+    let mut emitted_shows: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(len);
+    for (idx, maybe_key) in keys.iter().enumerate() {
+        match maybe_key {
+            None => out.push(idx),
+            Some(k) => {
+                if emitted_shows.insert(k.show_key.clone()) {
+                    if let Some(group) = show_groups.get(&k.show_key) {
+                        for &(orig_idx, _) in group {
+                            out.push(orig_idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn normalize_show_key(raw_title: &str) -> String {
+    static RE_LEADING_TAG: OnceLock<Regex> = OnceLock::new();
+    let re_leading = RE_LEADING_TAG
+        .get_or_init(|| Regex::new(r"^\s*(?:\[[^\]]+\]|\([^)]+\))\s*").unwrap());
+    let mut s = raw_title.trim();
+    while let Some(m) = re_leading.find(s) {
+        let next = s[m.end()..].trim();
+        if next.is_empty() {
+            break;
+        }
+        s = next;
+    }
+
+    let cleaned: String = s
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let mut tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    if tokens.len() >= 2 {
+        if let Some(last) = tokens.last() {
+            if last.len() == 4
+                && last.chars().all(|c| c.is_ascii_digit())
+                && (last.starts_with("19") || last.starts_with("20"))
+            {
+                tokens.pop();
+            }
+        }
+    }
+    tokens.join(" ")
+}
+
 fn collapse_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -639,5 +912,75 @@ mod tests {
         assert_eq!(no_grp.group, "");
         let no_grp_date = parse_release_name("Daily.Show.2026-05-14.mkv");
         assert_eq!(no_grp_date.group, "");
+    }
+
+    #[test]
+    fn parses_episode_order_keys_and_groups_per_show_preserving_movies() {
+        // Basic TV + multi-ep + specials + season pack + year normalization
+        let k1 = parse_episode_order_key("Charmed.S01E01.1080p.WEB.H264-GROUP").unwrap();
+        let k2 = parse_episode_order_key("Charmed.1998.S01E02E03.1080p.WEB").unwrap();
+        let k_pack = parse_episode_order_key("Charmed.S01.COMPLETE.1080p.BluRay").unwrap();
+        let k_s2 = parse_episode_order_key("Charmed.2x01.720p.HDTV").unwrap();
+        let k_spec = parse_episode_order_key("Charmed.S00E01.Unaired.Pilot.1080p").unwrap();
+        assert_eq!(k1.show_key, "charmed");
+        assert_eq!(k2.show_key, "charmed");
+        assert_eq!(k_pack.show_key, "charmed");
+        assert_eq!(k_s2.show_key, "charmed");
+        assert_eq!(k_spec.show_key, "charmed");
+        assert!(k1.sort_tuple < k2.sort_tuple);
+        assert!(k2.sort_tuple < k_pack.sort_tuple);
+        assert!(k_pack.sort_tuple < k_s2.sort_tuple);
+        assert!(k_s2.sort_tuple < k_spec.sort_tuple);
+
+        // Anime across different fansub groups share the same show_key
+        let a1 = parse_episode_order_key("[SubsPlease] Frieren - 01 (1080p) [ABC12345].mkv").unwrap();
+        let a2 = parse_episode_order_key("[Erai-raws] Frieren - 12v2 [1080p][HEVC].mkv").unwrap();
+        assert_eq!(a1.show_key, "frieren");
+        assert_eq!(a2.show_key, "frieren");
+        assert!(a1.sort_tuple < a2.sort_tuple);
+
+        // Verbose Season/Episode and dated shows
+        let v = parse_episode_order_key("Severance.Season.01.Episode.04.2160p").unwrap();
+        assert_eq!(v.show_key, "severance");
+        assert_eq!(v.sort_tuple, (0, 1, 0, 4));
+        let d1 = parse_episode_order_key("The.Daily.Show.2026.01.10.720p").unwrap();
+        let d2 = parse_episode_order_key("The.Daily.Show.2026.01.15.720p").unwrap();
+        assert_eq!(d1.show_key, "the daily show");
+        assert!(d1.sort_tuple < d2.sort_tuple);
+
+        // Movies & obfuscated hashes return None
+        assert!(parse_episode_order_key("Dune.Part.Two.2024.2160p.UHD.BluRay").is_none());
+        assert!(parse_episode_order_key("84050F66F05g2a18P2P8e86y56T25497.mkv").is_none());
+
+        // Per-show grouping preserves show anchor slots and leaves movies untouched
+        let queue = [
+            "Inception.2010.2160p.BluRay",
+            "ShowA.S02E01.1080p",
+            "ShowB.S01E05.1080p",
+            "ShowA.S01E02.1080p",
+            "Matrix.1999.2160p.REMUX",
+            "ShowB.S01E01.1080p",
+            "ShowA.S01E01.1080p",
+            "ShowA.S00E01.Special.1080p",
+        ];
+        let order = sort_indices_by_season_order(
+            queue.len(),
+            |i| parse_episode_order_key(queue[i]),
+            false,
+        );
+        let ordered_names: Vec<&str> = order.into_iter().map(|i| queue[i]).collect();
+        assert_eq!(
+            ordered_names,
+            vec![
+                "Inception.2010.2160p.BluRay",
+                "ShowA.S01E01.1080p",
+                "ShowA.S01E02.1080p",
+                "ShowA.S02E01.1080p",
+                "ShowA.S00E01.Special.1080p",
+                "ShowB.S01E01.1080p",
+                "ShowB.S01E05.1080p",
+                "Matrix.1999.2160p.REMUX",
+            ]
+        );
     }
 }

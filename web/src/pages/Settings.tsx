@@ -410,6 +410,10 @@ export const Settings: React.FC<Props> = ({ onConfigSaved, onToast }) => {
               ['remove_sample_files', 'Remove sample videos after unpack'],
               ['duplicate_detection', 'Reject duplicate NZBs'],
               ['preserve_history_on_arr_delete', 'Keep full history when *arr apps remove items'],
+              [
+                'prioritize_episodes_by_season_order',
+                'Prioritize episodes by season order (S01E01 → S01E02 per show, preempt later eps)',
+              ],
               ['create_job_folder', 'Create subfolder per completed job'],
             ] as const).map(([key, label]) => (
               <label key={key} className="flex items-center gap-2 cursor-pointer">

@@ -474,6 +474,7 @@ export interface AppConfig {
     routing_strategy: 'smart_score' | 'strict_priority' | 'round_robin';
     history_retention_days: number;
     preserve_history_on_arr_delete: boolean;
+    prioritize_episodes_by_season_order: boolean;
     duplicate_detection: boolean;
     cleanup_extensions: string[];
     unwanted_extensions: string[];
@@ -678,6 +679,7 @@ export interface SystemInfo {
   pause_remaining_secs?: number;
   postproc_paused: boolean;
   speed_limit_kbps: number;
+  prioritize_episodes_by_season_order?: boolean;
   totals: {
     day_bytes: number;
     week_bytes: number;

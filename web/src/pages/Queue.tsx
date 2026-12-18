@@ -5,6 +5,7 @@ import {
   Edit3,
   Gauge,
   GripVertical,
+  ListOrdered,
   Lock,
   Pause,
   Play,
@@ -30,11 +31,13 @@ interface Props {
   queue: JobView[];
   paused: boolean;
   postprocPaused: boolean;
+  seasonOrder: boolean;
   speedLimitKbps: number;
   categories: CategoryConfig[];
   scripts: string[];
   speedUnit: UiPreferences['speedUnit'];
   onOpenAdd: () => void;
+  onToggleSeasonOrder: () => void;
   onRefresh: () => void;
   onToast: (kind: 'success' | 'error' | 'info', msg: string) => void;
 }
@@ -43,11 +46,13 @@ export const Queue: React.FC<Props> = ({
   queue,
   paused,
   postprocPaused,
+  seasonOrder,
   speedLimitKbps,
   categories,
   scripts,
   speedUnit,
   onOpenAdd,
+  onToggleSeasonOrder,
   onRefresh,
   onToast,
 }) => {
@@ -158,6 +163,24 @@ export const Queue: React.FC<Props> = ({
             <option value={120}>2 hours</option>
             <option value={240}>4 hours</option>
           </select>
+          <button
+            type="button"
+            onClick={onToggleSeasonOrder}
+            className="velo-btn !text-xs"
+            style={
+              seasonOrder
+                ? {
+                    borderColor: 'var(--velo-accent)',
+                    color: 'var(--velo-accent)',
+                    backgroundColor: 'color-mix(in srgb, var(--velo-accent) 12%, transparent)',
+                  }
+                : undefined
+            }
+            title="Auto-group TV & anime episodes per show in S01E01 → S01E02 → S02E01 order and immediately preempt later episodes"
+          >
+            <ListOrdered className="h-3.5 w-3.5" />
+            Season Order: {seasonOrder ? 'ON' : 'OFF'}
+          </button>
           <select
             className="velo-input !py-1.5 !text-xs"
             value=""
@@ -165,13 +188,22 @@ export const Queue: React.FC<Props> = ({
             onChange={async (e) => {
               const v = e.target.value;
               if (!v) return;
-              const [sort, dir] = v.split(':') as ['name' | 'size' | 'avg_age' | 'priority', string];
+              const [sort, dir] = v.split(':') as [
+                'name' | 'size' | 'avg_age' | 'priority' | 'episode',
+                string,
+              ];
               await api.sortQueue(sort, dir === 'desc');
               onRefresh();
-              onToast('info', `Sorted queue by ${sort} (${dir})`);
+              onToast(
+                'info',
+                sort === 'episode'
+                  ? 'Sorted queue by season & episode order (S01E01 → ...)'
+                  : `Sorted queue by ${sort} (${dir})`,
+              );
             }}
           >
             <option value="">Sort queue...</option>
+            <option value="episode:asc">Season &amp; Episode (S01E01 → ...)</option>
             <option value="name:asc">Name (A–Z)</option>
             <option value="size:asc">Size (Smallest first)</option>
             <option value="size:desc">Size (Largest first)</option>

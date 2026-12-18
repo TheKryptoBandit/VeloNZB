@@ -7,6 +7,7 @@ import {
   Filter,
   Gauge,
   History,
+  ListOrdered,
   Palette,
   Pause,
   Pencil,
@@ -32,10 +33,13 @@ interface CommandItem {
 interface Props {
   open: boolean;
   paused: boolean;
+  seasonOrder: boolean;
   onClose: () => void;
   onNavigate: (page: PageId) => void;
   onOpenAdd: () => void;
   onTogglePause: () => void;
+  onToggleSeasonOrder: () => void;
+  onSortByEpisode: () => void;
   onToggleLogs: () => void;
   onRenameTab: () => void;
   onSetSpeed: (kbps: number) => void;
@@ -45,10 +49,13 @@ interface Props {
 export const CommandPalette: React.FC<Props> = ({
   open,
   paused,
+  seasonOrder,
   onClose,
   onNavigate,
   onOpenAdd,
   onTogglePause,
+  onToggleSeasonOrder,
+  onSortByEpisode,
   onToggleLogs,
   onRenameTab,
   onSetSpeed,
@@ -78,6 +85,22 @@ export const CommandPalette: React.FC<Props> = ({
         run: onTogglePause,
       },
       { id: 'logs', label: 'Toggle Live Log Console', group: 'Actions', shortcut: 'L', icon: <Terminal className="h-4 w-4" />, run: onToggleLogs },
+      {
+        id: 'season-order-toggle',
+        label: seasonOrder
+          ? 'Disable Episode Season Order Auto-Priority'
+          : 'Enable Episode Season Order Auto-Priority (S01E01 → ...)',
+        group: 'Actions',
+        icon: <ListOrdered className="h-4 w-4" />,
+        run: onToggleSeasonOrder,
+      },
+      {
+        id: 'sort-episode',
+        label: 'Sort Queue by Season & Episode (S01E01 → ...)',
+        group: 'Actions',
+        icon: <ListOrdered className="h-4 w-4" />,
+        run: onSortByEpisode,
+      },
       { id: 'rename-tab', label: 'Rename Browser Tab / Instance', group: 'Actions', icon: <Pencil className="h-4 w-4" />, run: onRenameTab },
       { id: 'sp0', label: 'Speed Limit: Unlimited', group: 'Bandwidth', icon: <Gauge className="h-4 w-4" />, run: () => onSetSpeed(0) },
       { id: 'sp50', label: 'Speed Limit: 50 MB/s', group: 'Bandwidth', icon: <Gauge className="h-4 w-4" />, run: () => onSetSpeed(50 * 1024) },
@@ -99,7 +122,19 @@ export const CommandPalette: React.FC<Props> = ({
         run: () => onApplyPreset(p.id),
       })),
     ],
-    [paused, onNavigate, onOpenAdd, onTogglePause, onToggleLogs, onRenameTab, onSetSpeed, onApplyPreset],
+    [
+      paused,
+      seasonOrder,
+      onNavigate,
+      onOpenAdd,
+      onTogglePause,
+      onToggleSeasonOrder,
+      onSortByEpisode,
+      onToggleLogs,
+      onRenameTab,
+      onSetSpeed,
+      onApplyPreset,
+    ],
   );
 
   const filtered = useMemo(() => {

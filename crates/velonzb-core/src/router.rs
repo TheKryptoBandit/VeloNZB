@@ -441,6 +441,45 @@ impl ServerRouter {
             .map(|e| e.value().active_connections.load(Ordering::Relaxed))
             .sum()
     }
+
+    /// Returns `true` if at least one enabled primary (non-backup) server — or any enabled server
+    /// when only backup servers exist — currently has an unused connection slot and a closed circuit.
+    pub fn has_idle_dispatch_slot(&self) -> bool {
+        let now = Instant::now();
+        let mut has_primary = false;
+        let mut primary_idle = false;
+        let mut any_idle = false;
+        for entry in self.servers.iter() {
+            let st = entry.value();
+            let cfg = &st.config;
+            if !cfg.enabled || cfg.host.trim().is_empty() || cfg.connections == 0 {
+                continue;
+            }
+            if !cfg.backup {
+                has_primary = true;
+            }
+            let open = st
+                .mutable
+                .lock()
+                .circuit_open_until
+                .map(|u| u > now)
+                .unwrap_or(false);
+            if open {
+                continue;
+            }
+            if st.active_connections.load(Ordering::Relaxed) < cfg.connections {
+                any_idle = true;
+                if !cfg.backup {
+                    primary_idle = true;
+                }
+            }
+        }
+        if has_primary {
+            primary_idle
+        } else {
+            any_idle
+        }
+    }
 }
 
 #[cfg(test)]

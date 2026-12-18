@@ -35,7 +35,7 @@ VeloNZB is engineered as a fast, low-overhead drop-in replacement for SABnzbd (`
 | **Auth / SSO** | PBKDF2-HMAC-SHA256 login (`HttpOnly` signed cookies) + trusted reverse-proxy headers (`Remote-User` / `X-Auth-Request-User`) | Basic HTTP / form auth |
 | **Web UI** | Real-time WebSocket React 19 SPA, installable **PWA**, customizable themes/widgets, live password-prompt toast | Polling template UI |
 
-> **Honest status note (`v0.1.x`):** VeloNZB has been verified on real Usenet feeds and automated test suites, including graceful runtime SSE2 fallback and live NNTP auto-pipeline fallback. Running it side-by-side with SABnzbd first (see [Side-by-Side Testing](#side-by-side-testing-in-an-existing-stack)) is recommended before fully retiring a long-running setup.
+> **Honest status note (`v0.2.x`):** VeloNZB has been verified on real Usenet feeds and automated test suites, including graceful runtime SSE2 fallback and live NNTP auto-pipeline fallback. Running it side-by-side with SABnzbd first (see [Side-by-Side Testing](#side-by-side-testing-in-an-existing-stack)) is recommended before fully retiring a long-running setup.
 
 ---
 
@@ -47,6 +47,7 @@ VeloNZB is engineered as a fast, low-overhead drop-in replacement for SABnzbd (`
 - **Coalesced RAM Write Cache & Positional I/O** — Out-of-order segments merge in a bounded `BTreeMap` cache (up to 32 MiB contiguous writes), pre-allocated on disk and written via positional `pwrite`/`seek_write`.
 - **Smart Multi-Server Routing** — `smart_score`, `strict_priority`, and `round_robin` routing across primary and backup/fill pools with retention filtering, monthly quotas, EWMA latency scoring, `400`/`502`/`503` connection-limit backoff (while reusing healthy idle sockets), and exponential circuit breakers (`5s → 60s`) that defer queued jobs cleanly without falsely marking articles missing.
 - **Per-Job Bandwidth Caps & Fast Dead-Post Abort** — Throttle individual downloads alongside global caps, timed pause, idle connection spilling, optional pre-download `STAT` sampling, and early abort when missing bytes exceed available PAR2 recovery.
+- **Season-Order Episode Prioritization** — Optional per-show chronological queue ordering (`S01E01 → S01E02 → S02E01`, supporting TV, season packs, dated shows, and anime numbering) that immediately preempts later in-progress episodes with zero lost progress so you can start watching earlier episodes while the rest of a season downloads.
 
 ### Verification, Repair & Post-Processing
 - **Smart PAR2 Hold** — Defers downloading `.volXX+YY.par2` recovery volumes unless damage is actually detected, then releases only the exact blocks needed.
@@ -193,7 +194,7 @@ npm ci
 npm run build
 cd ..
 
-# 2. Run the full workspace test suite (39 unit + integration + E2E tests)
+# 2. Run the full workspace test suite (unit + integration + E2E tests)
 cargo test --workspace
 
 # 3. Run VeloNZB locally

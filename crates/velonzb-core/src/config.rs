@@ -343,6 +343,9 @@ pub struct EngineConfig {
     pub routing_strategy: RoutingStrategy,
     pub history_retention_days: u32,
     pub preserve_history_on_arr_delete: bool,
+    /// Automatically group queued TV episodes by show and prioritize earlier seasons/episodes
+    /// (`S01E01 -> S01E02 -> S02E01`), preempting later in-progress episodes cleanly.
+    pub prioritize_episodes_by_season_order: bool,
     pub duplicate_detection: bool,
     pub cleanup_extensions: Vec<String>,
     pub unwanted_extensions: Vec<String>,
@@ -389,6 +392,7 @@ impl Default for EngineConfig {
             routing_strategy: RoutingStrategy::SmartScore,
             history_retention_days: 90,
             preserve_history_on_arr_delete: true,
+            prioritize_episodes_by_season_order: false,
             duplicate_detection: true,
             cleanup_extensions: vec![
                 ".par2".into(),

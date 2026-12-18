@@ -5,6 +5,17 @@ All notable changes to **VeloNZB** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-18
+
+### Added
+- **Prioritize episodes by season order (`prioritize_episodes_by_season_order`):** Opt-in queue mode that groups queued TV and anime episodes per show at each show's earliest queue slot and orders them chronologically (`S01E01 → S01E02 → S02E01`, full season packs after individual episodes of the same season, `S00` specials after regular seasons, plus `1x02`, `Season N Episode M`, dated `YYYY.MM.DD`, and anime `[Group] Title - 01` / `EP01` formats) while keeping movies, obfuscated jobs, and priority tiers untouched.
+- **Immediate preemption of later episodes:** When an earlier episode arrives (e.g. Sonarr queuing seasons out of order) or Season Order is enabled, actively downloading later episodes with remaining pending segments are cleanly yielded back to `Queued` (preserving all downloaded segments, disk buffers, and accurate elapsed timing) so connections switch straight to `S01E01` for faster watch-as-you-download playback.
+- **Queue toolbar toggle, one-click sort & Command Palette actions:** Toggle **Season Order: ON/OFF** directly in the **Queue** toolbar, **Settings → Engine**, `POST /api/v1/queue/season-order`, or **`Ctrl+K`**, and sort any existing queue on demand via **Sort queue → Season & Episode (S01E01 → ...)** (`POST /api/v1/queue/sort` with `sort: "episode"` or SABnzbd `mode=queue&name=sort&sort=episode`).
+
+### Fixed
+- **Active-job `queue_order` persistence on reorder:** `reorder_jobs` now updates in-memory `queue_order` on active jobs as well as SQLite so the 1-second checkpoint loop never reverts manual drags, queue sorts, or season-order preemptions.
+- **Dispatcher idle-slot spilling:** Gated `fill_idle_connections` spilling on actual idle primary dispatch slots (`has_idle_dispatch_slot`) so lower-ordered or preempted episodes stay `Queued` while the top episode saturates server connections.
+
 ## [0.1.4] - 2026-12-14
 
 ### Fixed

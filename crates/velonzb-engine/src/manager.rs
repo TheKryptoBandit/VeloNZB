@@ -182,6 +182,10 @@ impl DownloadManager {
             low_disk_warned: AtomicBool::new(false),
         });
 
+        if mgr.config.read().engine.prioritize_episodes_by_season_order {
+            let _ = mgr.apply_season_order_sort(false);
+        }
+
         mgr.telemetry.push_log(
             "INFO",
             "engine",
@@ -480,12 +484,13 @@ impl DownloadManager {
     where
         F: FnOnce(&mut AppConfig) -> Result<()>,
     {
-        let updated = {
+        let (was_season_order, updated) = {
             let mut guard = self.config.write();
+            let prev_season = guard.engine.prioritize_episodes_by_season_order;
             mutator(&mut guard)?;
             guard.ensure_directories()?;
             guard.save(&self.config_path)?;
-            guard.clone()
+            (prev_season, guard.clone())
         };
 
         let usage = self.db.load_server_usage_summary().unwrap_or_default();
@@ -496,6 +501,9 @@ impl DownloadManager {
             updated.engine.preallocate_files,
         );
         self.recompute_limiter();
+        if !was_season_order && updated.engine.prioritize_episodes_by_season_order {
+            let _ = self.apply_season_order_sort(true);
+        }
         self.telemetry.broadcast(WsEvent::ConfigUpdated);
         self.telemetry
             .broadcast(WsEvent::ServersUpdated(self.router.snapshot_stats()));
@@ -557,20 +565,114 @@ impl DownloadManager {
 
     pub fn sort_queue(&self, sort_by: &str, descending: bool) -> Result<()> {
         let mut jobs = self.db.list_jobs()?;
-        jobs.sort_by(|a, b| {
-            let ord = match sort_by.to_lowercase().as_str() {
-                "avg_age" | "age" => a
-                    .avg_age_days
-                    .partial_cmp(&b.avg_age_days)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-                "size" | "bytes" => a.total_bytes.cmp(&b.total_bytes),
-                "priority" => a.priority.cmp(&b.priority),
-                _ => nzb::natural_cmp(&a.name, &b.name),
+        let lower = sort_by.to_lowercase();
+        let is_episode_sort = matches!(lower.as_str(), "episode" | "season" | "season_order");
+        let ids: Vec<String> = if is_episode_sort {
+            compute_season_order_ids(&jobs, descending)
+        } else {
+            jobs.sort_by(|a, b| {
+                let ord = match lower.as_str() {
+                    "avg_age" | "age" => a
+                        .avg_age_days
+                        .partial_cmp(&b.avg_age_days)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                    "size" | "bytes" => a.total_bytes.cmp(&b.total_bytes),
+                    "priority" => a.priority.cmp(&b.priority),
+                    _ => nzb::natural_cmp(&a.name, &b.name),
+                };
+                if descending { ord.reverse() } else { ord }
+            });
+            jobs.into_iter().map(|j| j.id).collect()
+        };
+        self.reorder_jobs(&ids)?;
+        if is_episode_sort {
+            self.preempt_lower_downloading_jobs(&ids);
+        }
+        self.work_notify.notify_one();
+        Ok(())
+    }
+
+    /// Groups queued TV/anime episodes by show (within each priority tier) in chronological
+    /// `S01E01 -> S01E02 -> S02E01` order. When `preempt_downloading` is `true`, any later episode
+    /// currently `Downloading` is cleanly yielded back to `Queued` (with zero lost progress) so
+    /// connections switch immediately to the earlier episode.
+    pub fn apply_season_order_sort(&self, preempt_downloading: bool) -> Result<bool> {
+        let jobs = self.db.list_jobs()?;
+        if jobs.len() < 2 {
+            return Ok(false);
+        }
+        let ordered = compute_season_order_ids(&jobs, false);
+        let unchanged = jobs.iter().zip(ordered.iter()).all(|(j, id)| j.id == *id);
+        if unchanged {
+            return Ok(false);
+        }
+        self.reorder_jobs(&ordered)?;
+        if preempt_downloading {
+            self.preempt_lower_downloading_jobs(&ordered);
+        }
+        self.work_notify.notify_one();
+        Ok(true)
+    }
+
+    fn preempt_lower_downloading_jobs(&self, ordered_ids: &[String]) {
+        let Ok(jobs) = self.db.list_jobs() else {
+            return;
+        };
+        let mut by_id: HashMap<&str, &JobRecord> = HashMap::with_capacity(jobs.len());
+        for j in &jobs {
+            by_id.insert(j.id.as_str(), j);
+        }
+
+        let mut top_runnable: Option<(usize, String)> = None;
+        for (idx, id) in ordered_ids.iter().enumerate() {
+            if let Some(j) = by_id.get(id.as_str()) {
+                if matches!(j.status, JobStatus::Queued | JobStatus::Downloading) {
+                    top_runnable = Some((idx, j.name.clone()));
+                    break;
+                }
+            }
+        }
+        let Some((top_idx, top_name)) = top_runnable else {
+            return;
+        };
+
+        let mut preempted_any = false;
+        for id in ordered_ids.iter().skip(top_idx + 1) {
+            let Some(rt) = self.active_jobs.get(id) else {
+                continue;
             };
-            if descending { ord.reverse() } else { ord }
-        });
-        let ids: Vec<String> = jobs.into_iter().map(|j| j.id).collect();
-        self.reorder_jobs(&ids)
+            // Don't interrupt a job that has zero pending segments left (draining into post-proc)
+            if rt.pending.lock().is_empty() {
+                continue;
+            }
+            let preempted_name = {
+                let mut jg = rt.job.lock();
+                if jg.status != JobStatus::Downloading {
+                    None
+                } else {
+                    if let Some(start) = rt.download_start.lock().take() {
+                        *rt.download_elapsed_secs.lock() += start.elapsed().as_secs_f64();
+                    }
+                    rt.speed_bps.store(0, Ordering::Relaxed);
+                    jg.status = JobStatus::Queued;
+                    let _ = self.db.update_job(&jg);
+                    Some(jg.name.clone())
+                }
+            };
+            if let Some(name) = preempted_name {
+                preempted_any = true;
+                self.telemetry.push_log(
+                    "INFO",
+                    "queue",
+                    format!("Yielded '{name}' back to queue to prioritize '{top_name}'"),
+                );
+            }
+        }
+
+        if preempted_any {
+            self.broadcast_queue_snapshot();
+            self.work_notify.notify_one();
+        }
     }
 
     pub fn delete_job_file(&self, id_or_nzo: &str, file_id: i64) -> Result<()> {
@@ -1036,10 +1138,18 @@ impl DownloadManager {
             json!({ "id": job.id, "nzo_id": job.nzo_id, "name": job.name, "category": job.category, "bytes": job.total_bytes }),
         );
 
-        let view = self.to_job_view(job.clone());
-        self.telemetry.broadcast(WsEvent::JobUpdated(view));
+        let reordered = if cfg.engine.prioritize_episodes_by_season_order {
+            self.apply_season_order_sort(true).unwrap_or(false)
+        } else {
+            false
+        };
+
+        if !reordered {
+            let view = self.to_job_view(job.clone());
+            self.telemetry.broadcast(WsEvent::JobUpdated(view));
+        }
         self.work_notify.notify_one();
-        Ok(job)
+        Ok(self.db.get_job(&job.id)?.unwrap_or(job))
     }
 
     pub fn list_queue_views(&self) -> Result<Vec<JobView>> {
@@ -1139,6 +1249,20 @@ impl DownloadManager {
 
     pub fn reorder_jobs(&self, ordered_ids: &[String]) -> Result<()> {
         self.db.reorder_jobs(ordered_ids)?;
+        for (idx, id) in ordered_ids.iter().enumerate() {
+            let new_order = (idx as i64) + 1;
+            if let Some(rt) = self.active_jobs.get(id) {
+                rt.job.lock().queue_order = new_order;
+            } else {
+                for entry in self.active_jobs.iter() {
+                    let mut jg = entry.value().job.lock();
+                    if jg.nzo_id == *id {
+                        jg.queue_order = new_order;
+                        break;
+                    }
+                }
+            }
+        }
         self.broadcast_queue_snapshot();
         Ok(())
     }
@@ -2181,8 +2305,10 @@ impl DownloadManager {
                     self.maybe_start_postproc(Arc::clone(&rt));
                 }
 
-                // Unless `fill_idle_connections` is enabled, concentrate all sockets strictly on the top job
-                if !fill_idle && !is_drained {
+                // Unless `fill_idle_connections` is enabled AND primary dispatch slots are actually
+                // idle, keep all sockets focused on the highest-ordered job (avoiding prematurely
+                // flipping lower queued or preempted episodes back into `Downloading`).
+                if !is_drained && (!fill_idle || !self.router.has_idle_dispatch_slot()) {
                     break;
                 }
             }
@@ -3794,6 +3920,32 @@ fn evaluate_early_abort(
     None
 }
 
+fn compute_season_order_ids(jobs: &[JobRecord], descending: bool) -> Vec<String> {
+    let mut out = Vec::with_capacity(jobs.len());
+    let mut start = 0;
+    while start < jobs.len() {
+        let prio = jobs[start].priority;
+        let mut end = start + 1;
+        while end < jobs.len() && jobs[end].priority == prio {
+            end += 1;
+        }
+        let slice = &jobs[start..end];
+        let order = sorter::sort_indices_by_season_order(
+            slice.len(),
+            |i| {
+                let j = &slice[i];
+                sorter::extract_job_episode_key(&j.name, &j.original_name, &j.nzb_filename)
+            },
+            descending,
+        );
+        for idx in order {
+            out.push(slice[idx].id.clone());
+        }
+        start = end;
+    }
+    out
+}
+
 fn parse_content_disposition_filename(header: &str) -> Option<String> {
     for part in header.split(';') {
         let p = part.trim();
@@ -3809,7 +3961,7 @@ fn parse_content_disposition_filename(header: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::evaluate_early_abort;
+    use super::*;
 
     #[test]
     fn early_abort_handles_dmca_vs_healthy_obfuscated_and_large_par2() {
@@ -3832,5 +3984,101 @@ mod tests {
 
         // 5. Explicit PAR2 (50 MiB) is NOT falsely aborted by an early burst of missing segments (10 OK, 15 missing = 10 MiB)
         assert!(evaluate_early_abort(2 * gib, 10, 15, 10 * mib, 50 * mib, false).is_none());
+    }
+
+    #[tokio::test]
+    async fn season_order_auto_sorts_respects_priority_and_preempts_later_episode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        let mut cfg = AppConfig::default();
+        cfg.paths.data_dir = tmp.path().join("data");
+        cfg.paths.incomplete_dir = tmp.path().join("inc");
+        cfg.paths.complete_dir = tmp.path().join("cmp");
+        cfg.paths.nzb_backup_dir = tmp.path().join("bak");
+        cfg.paths.scripts_dir = tmp.path().join("scripts");
+        cfg.paths.watched_dir = tmp.path().join("watch");
+        cfg.engine.prioritize_episodes_by_season_order = true;
+        cfg.engine.duplicate_detection = false;
+        cfg.save(&cfg_path).unwrap();
+
+        let mgr = DownloadManager::new(cfg_path, cfg).unwrap();
+
+        let make_nzb = |title: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+                <nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+                  <head><meta type="title">{title}</meta></head>
+                  <file poster="p@test" date="1760000000" subject='"{title}.mkv" yEnc (1/2)'>
+                    <groups><group>alt.test</group></groups>
+                    <segments>
+                      <segment bytes="1024" number="1">{title}-1@test</segment>
+                      <segment bytes="1024" number="2">{title}-2@test</segment>
+                    </segments>
+                  </file>
+                </nzb>"#
+            )
+        };
+
+        let add = |title: &str, prio: Option<i32>, paused: Option<bool>| {
+            let m = Arc::clone(&mgr);
+            let xml = make_nzb(title);
+            let fname = format!("{title}.nzb");
+            async move {
+                m.add_nzb_bytes(
+                    xml.as_bytes(),
+                    &fname,
+                    AddNzbOptions {
+                        priority: prio,
+                        paused,
+                        category: Some("tv".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // Queue a paused high-priority movie (must remain #1 and must not interfere with preemption),
+        // then out-of-order episodes across 2 shows
+        add("Dune.Part.Two.2024.2160p", Some(1), Some(true)).await;
+        add("Charmed.S02E05.1080p", Some(0), None).await;
+        add("Severance.S01E03.1080p", Some(0), None).await;
+        let ep10 = add("Charmed.S01E10.1080p", Some(0), None).await;
+
+        // Simulate Charmed S01E10 actively downloading (loaded in active_jobs with pending segments)
+        let rt_ep10 = mgr.ensure_job_loaded(&ep10).unwrap();
+        {
+            let mut jg = rt_ep10.job.lock();
+            jg.status = JobStatus::Downloading;
+            *rt_ep10.download_start.lock() = Some(Instant::now());
+            mgr.db.update_job(&jg).unwrap();
+        }
+
+        // Now Sonarr delivers Charmed S01E01 — it must jump ahead of S01E10 and preempt it cleanly!
+        add("Charmed.S01E01.1080p", Some(0), None).await;
+        add("Severance.S01E01.1080p", Some(0), None).await;
+
+        let views = mgr.list_queue_views().unwrap();
+        let names: Vec<&str> = views.iter().map(|v| v.job.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Dune.Part.Two.2024.2160p",
+                "Charmed.S01E01.1080p",
+                "Charmed.S01E10.1080p",
+                "Charmed.S02E05.1080p",
+                "Severance.S01E01.1080p",
+                "Severance.S01E03.1080p",
+            ]
+        );
+
+        // Charmed S01E10 must have been cleanly yielded back to Queued with updated in-memory queue_order
+        let ep10_view = views
+            .iter()
+            .find(|v| v.job.id == ep10.id)
+            .expect("S01E10 still in queue");
+        assert_eq!(ep10_view.job.status, JobStatus::Queued);
+        assert_eq!(rt_ep10.job.lock().queue_order, 3);
     }
 }

@@ -111,7 +111,12 @@ export const api = {
     ),
 
   getQueue: () =>
-    req<{ jobs: JobView[]; paused: boolean; postproc_paused: boolean }>('/queue'),
+    req<{
+      jobs: JobView[];
+      paused: boolean;
+      postproc_paused: boolean;
+      prioritize_episodes_by_season_order?: boolean;
+    }>('/queue'),
   uploadNzbs: (form: FormData) =>
     req<{ added: JobView[]; errors: { file: string; error: string }[] }>('/queue/upload', {
       method: 'POST',
@@ -140,8 +145,13 @@ export const api = {
   resumePostProc: () => req('/queue/postproc/resume', { method: 'POST' }),
   reorderQueue: (ids: string[]) =>
     req('/queue/reorder', { method: 'POST', body: JSON.stringify({ ids }) }),
-  sortQueue: (sort: 'name' | 'size' | 'avg_age' | 'priority', desc = false) =>
+  sortQueue: (sort: 'name' | 'size' | 'avg_age' | 'priority' | 'episode', desc = false) =>
     req('/queue/sort', { method: 'POST', body: JSON.stringify({ sort, desc }) }),
+  setSeasonOrder: (enabled: boolean) =>
+    req<{ ok: boolean; enabled: boolean }>('/queue/season-order', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
   setSpeedLimit: (payload: { kbps?: number; percent?: number }) =>
     req('/queue/speedlimit', { method: 'POST', body: JSON.stringify(payload) }),
   patchJob: (id: string, payload: Record<string, unknown>) =>
