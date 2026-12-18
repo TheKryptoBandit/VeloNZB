@@ -713,6 +713,62 @@ export interface InstanceActionResult {
   message: string;
 }
 
+export interface FleetInstanceSummary {
+  id: string;
+  is_self: boolean;
+  name: string;
+  url: string;
+  web_url: string;
+  online: boolean;
+  version: string | null;
+  speed_bps: number;
+  speed_limit_kbps: number;
+  paused: boolean;
+  postproc_paused: boolean;
+  queue_count: number;
+  queue_remaining_bytes: number;
+  active_connections: number;
+  total_connections: number;
+  disk_write_bps: number;
+  incomplete_free_bytes: number;
+  incomplete_total_bytes: number;
+  complete_free_bytes: number;
+  complete_total_bytes: number;
+  update_available: string | null;
+  day_bytes: number;
+  error: string | null;
+}
+
+export interface FleetJobItem {
+  instance_id: string;
+  instance_name: string;
+  is_self: boolean;
+  job: JobView;
+}
+
+export interface FleetHistoryItem {
+  instance_id: string;
+  instance_name: string;
+  is_self: boolean;
+  record: HistoryRecord;
+}
+
+export interface FleetOverview {
+  timestamp: number;
+  combined_speed_bps: number;
+  combined_disk_write_bps: number;
+  combined_queue_count: number;
+  combined_queue_remaining_bytes: number;
+  combined_active_connections: number;
+  combined_total_connections: number;
+  combined_day_bytes: number;
+  online_count: number;
+  total_count: number;
+  instances: FleetInstanceSummary[];
+  jobs: FleetJobItem[];
+  recent_history: FleetHistoryItem[];
+}
+
 export interface ReleaseInfo {
   tag: string;
   version: string;
@@ -781,6 +837,7 @@ export interface SystemInfo {
 }
 
 export type PageId =
+  | 'fleet'
   | 'dashboard'
   | 'queue'
   | 'history'

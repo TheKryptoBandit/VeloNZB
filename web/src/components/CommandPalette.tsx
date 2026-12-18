@@ -9,6 +9,7 @@ import {
   Gauge,
   History,
   ListOrdered,
+  Network,
   Palette,
   Pause,
   Pencil,
@@ -35,6 +36,7 @@ interface Props {
   open: boolean;
   paused: boolean;
   seasonOrder: boolean;
+  hasFleet?: boolean;
   onClose: () => void;
   onNavigate: (page: PageId) => void;
   onOpenAdd: () => void;
@@ -52,6 +54,7 @@ export const CommandPalette: React.FC<Props> = ({
   open,
   paused,
   seasonOrder,
+  hasFleet = false,
   onClose,
   onNavigate,
   onOpenAdd,
@@ -110,6 +113,18 @@ export const CommandPalette: React.FC<Props> = ({
       { id: 'sp50', label: 'Speed Limit: 50 MB/s', group: 'Bandwidth', icon: <Gauge className="h-4 w-4" />, run: () => onSetSpeed(50 * 1024) },
       { id: 'sp20', label: 'Speed Limit: 20 MB/s', group: 'Bandwidth', icon: <Gauge className="h-4 w-4" />, run: () => onSetSpeed(20 * 1024) },
       { id: 'sp5', label: 'Speed Limit: 5 MB/s', group: 'Bandwidth', icon: <Gauge className="h-4 w-4" />, run: () => onSetSpeed(5 * 1024) },
+      ...(hasFleet
+        ? [
+            {
+              id: 'nav-f',
+              label: 'Go to Shared Fleet Dashboard',
+              group: 'Navigate',
+              shortcut: 'G F',
+              icon: <Network className="h-4 w-4" />,
+              run: () => onNavigate('fleet'),
+            },
+          ]
+        : []),
       { id: 'nav-d', label: 'Go to Dashboard', group: 'Navigate', shortcut: 'G D', icon: <Activity className="h-4 w-4" />, run: () => onNavigate('dashboard') },
       { id: 'nav-q', label: 'Go to Queue', group: 'Navigate', shortcut: 'G Q', icon: <Download className="h-4 w-4" />, run: () => onNavigate('queue') },
       { id: 'nav-h', label: 'Go to History', group: 'Navigate', shortcut: 'G H', icon: <History className="h-4 w-4" />, run: () => onNavigate('history') },
@@ -129,6 +144,7 @@ export const CommandPalette: React.FC<Props> = ({
     [
       paused,
       seasonOrder,
+      hasFleet,
       onNavigate,
       onOpenAdd,
       onTogglePause,

@@ -20,6 +20,7 @@ import { formatBytes } from '../utils/format';
 interface Props {
   open: boolean;
   initialFiles?: File[];
+  targetInstanceName?: string | null;
   categories: CategoryConfig[];
   scripts: string[];
   onClose: () => void;
@@ -30,6 +31,7 @@ interface Props {
 export const AddNzbModal: React.FC<Props> = ({
   open,
   initialFiles,
+  targetInstanceName,
   categories,
   scripts,
   onClose,
@@ -186,7 +188,20 @@ export const AddNzbModal: React.FC<Props> = ({
       >
         <div className="flex items-center justify-between">
           <div>
-            <h2 className="text-lg font-semibold">Add NZB Download</h2>
+            <div className="flex items-center gap-2">
+              <h2 className="text-lg font-semibold">Add NZB Download</h2>
+              {targetInstanceName && (
+                <span
+                  className="velo-badge !text-[11px]"
+                  style={{
+                    backgroundColor: 'color-mix(in srgb, var(--velo-accent) 16%, transparent)',
+                    color: 'var(--velo-accent)',
+                  }}
+                >
+                  Target: {targetInstanceName}
+                </span>
+              )}
+            </div>
             <p className="text-xs" style={{ color: 'var(--velo-muted)' }}>
               Supports .nzb, gzipped .nzb.gz, inline {'{{password}}'}, and custom rules
             </p>

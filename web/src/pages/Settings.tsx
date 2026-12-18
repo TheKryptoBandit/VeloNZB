@@ -1137,11 +1137,12 @@ export const Settings: React.FC<Props> = ({ initialTab, onConfigSaved, onToast }
           <div className="velo-card p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 className="text-sm font-semibold">Linked VeloNZB Instances (Fleet Switcher)</h2>
+                <h2 className="text-sm font-semibold">Linked VeloNZB Instances (Shared Fleet Dashboard)</h2>
                 <p style={{ color: 'var(--velo-muted)' }}>
                   Link sibling containers (such as <span className="font-mono">velonzb-tv</span> and{' '}
-                  <span className="font-mono">velonzb-movies</span>) to view combined speed and queue
-                  counts in the header, switch in 1 click, and trigger Update All Instances.
+                  <span className="font-mono">velonzb-movies</span>) to manage every queue, history,
+                  live speed graph, settings page, and fleet-wide self-update from one shared dashboard
+                  and browser tab via server-side API proxying.
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -1188,9 +1189,11 @@ export const Settings: React.FC<Props> = ({ initialTab, onConfigSaved, onToast }
                 <code className="font-mono">http://host.docker.internal:8282</code> (cross-stack Docker Desktop).
               </div>
               <div>
-                <strong>Browser URL (optional):</strong> Link opened when clicking <em>Open</em> in the header switcher — e.g.{' '}
+                <strong>Browser URL (optional):</strong> Only used if you click the external pop-out icon
+                to open a sibling in a separate browser tab — e.g.{' '}
                 <code className="font-mono">http://192.168.1.50:8282</code> or{' '}
-                <code className="font-mono">http://localhost:8282</code> (defaults to API URL if blank).
+                <code className="font-mono">http://localhost:8282</code>. In-tab switching and the
+                Shared Fleet Dashboard use the server-side API URL automatically.
               </div>
             </div>
 
@@ -1341,7 +1344,7 @@ export const Settings: React.FC<Props> = ({ initialTab, onConfigSaved, onToast }
                     className="velo-badge !text-[10px] font-mono"
                     style={{ backgroundColor: 'var(--velo-elevated)', color: 'var(--velo-accent)' }}
                   >
-                    v{updateStatus?.current_version ?? '0.4.0'}
+                    v{updateStatus?.current_version ?? '0.5.0'}
                   </span>
                   {updateStatus?.running_override ? (
                     <span className="velo-badge !text-[10px] bg-cyan-500/15 text-cyan-300">

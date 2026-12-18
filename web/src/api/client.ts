@@ -3,6 +3,7 @@ import type {
   AuthStatus,
   CategoryConfig,
   ExternalToolStatus,
+  FleetOverview,
   HistoryRecord,
   InstanceActionResult,
   InstanceLiveStatus,
@@ -35,6 +36,16 @@ import type {
 
 const API_KEY_STORAGE = 'velonzb_api_key';
 
+let activeInstanceId: string | null = null;
+
+export function getActiveInstanceId(): string | null {
+  return activeInstanceId;
+}
+
+export function setActiveInstanceId(id: string | null) {
+  activeInstanceId = id && id !== 'self' ? id : null;
+}
+
 export function getStoredApiKey(): string {
   return localStorage.getItem(API_KEY_STORAGE) || '';
 }
@@ -47,7 +58,21 @@ export function setStoredApiKey(key: string) {
   }
 }
 
-async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
+function isHostOnlyPath(path: string): boolean {
+  return (
+    path.startsWith('/auth/') ||
+    path === '/instances' ||
+    path.startsWith('/instances/') ||
+    path === '/ui' ||
+    path.startsWith('/ui?')
+  );
+}
+
+async function req<T>(
+  path: string,
+  init: RequestInit = {},
+  target: 'active' | 'local' | string = 'active',
+): Promise<T> {
   const headers = new Headers(init.headers);
   const apiKey = getStoredApiKey();
   if (apiKey) {
@@ -56,7 +81,16 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  const resp = await fetch(`/api/v1${path}`, {
+
+  let effectivePath = path;
+  if (target !== 'local' && !isHostOnlyPath(path)) {
+    const instId = target === 'active' ? activeInstanceId : target === 'self' ? null : target;
+    if (instId) {
+      effectivePath = `/instances/${encodeURIComponent(instId)}/proxy${path}`;
+    }
+  }
+
+  const resp = await fetch(`/api/v1${effectivePath}`, {
     credentials: 'same-origin',
     ...init,
     headers,
@@ -104,10 +138,12 @@ export const api = {
     ),
 
   systemInfo: () => req<SystemInfo>('/system/info'),
+  localSystemInfo: () => req<SystemInfo>('/system/info', {}, 'local'),
   systemTools: () => req<ExternalToolStatus[]>('/system/tools'),
   systemScripts: () => req<string[]>('/system/scripts'),
   systemLogs: (limit = 200) => req<LogEntry[]>(`/system/logs?limit=${limit}`),
   systemTelemetry: () => req<TelemetrySnapshot[]>('/system/telemetry'),
+  systemTelemetryLatest: () => req<TelemetrySnapshot[]>('/system/telemetry?latest=true'),
   runBenchmark: (size_mb = 32, compare_scalar = true) =>
     req<{ simd: YencBenchmarkResult; scalar: YencBenchmarkResult | null; speedup: number | null }>(
       '/system/benchmark',
@@ -274,19 +310,85 @@ export const api = {
   saveWatched: (folders: WatchedFolderConfig[]) =>
     req<WatchedFolderConfig[]>('/watched-folders', { method: 'PUT', body: JSON.stringify(folders) }),
 
-  getInstances: () => req<SiblingInstanceConfig[]>('/instances'),
+  getInstances: () => req<SiblingInstanceConfig[]>('/instances', {}, 'local'),
   saveInstances: (instances: SiblingInstanceConfig[]) =>
-    req<SiblingInstanceConfig[]>('/instances', { method: 'PUT', body: JSON.stringify(instances) }),
-  getInstancesStatus: () => req<InstanceLiveStatus[]>('/instances/status'),
+    req<SiblingInstanceConfig[]>(
+      '/instances',
+      { method: 'PUT', body: JSON.stringify(instances) },
+      'local',
+    ),
+  getInstancesStatus: () => req<InstanceLiveStatus[]>('/instances/status', {}, 'local'),
+  getFleetOverview: (historyLimit = 25) =>
+    req<FleetOverview>(`/instances/overview?history_limit=${historyLimit}`, {}, 'local'),
   testInstance: (inst: SiblingInstanceConfig) =>
-    req<InstanceLiveStatus>('/instances/test', { method: 'POST', body: JSON.stringify(inst) }),
+    req<InstanceLiveStatus>(
+      '/instances/test',
+      { method: 'POST', body: JSON.stringify(inst) },
+      'local',
+    ),
   fleetCheckUpdates: () =>
-    req<InstanceActionResult[]>('/instances/check-updates', { method: 'POST' }),
+    req<InstanceActionResult[]>('/instances/check-updates', { method: 'POST' }, 'local'),
   fleetUpdateAll: (waitForIdle = true) =>
-    req<InstanceActionResult[]>('/instances/update-all', {
-      method: 'POST',
-      body: JSON.stringify({ wait_for_idle: waitForIdle }),
-    }),
+    req<InstanceActionResult[]>(
+      '/instances/update-all',
+      {
+        method: 'POST',
+        body: JSON.stringify({ wait_for_idle: waitForIdle }),
+      },
+      'local',
+    ),
+  fleetPauseAll: () =>
+    req<InstanceActionResult[]>('/instances/pause-all', { method: 'POST' }, 'local'),
+  fleetResumeAll: () =>
+    req<InstanceActionResult[]>('/instances/resume-all', { method: 'POST' }, 'local'),
+
+  // Direct per-instance actions used from the Shared Fleet Dashboard
+  instancePauseAll: (instanceId: string) =>
+    req('/queue/pause', { method: 'POST' }, instanceId === 'self' ? 'local' : instanceId),
+  instanceResumeAll: (instanceId: string) =>
+    req('/queue/resume', { method: 'POST' }, instanceId === 'self' ? 'local' : instanceId),
+  instanceSetSpeedLimit: (instanceId: string, kbps: number) =>
+    req(
+      '/queue/speedlimit',
+      { method: 'POST', body: JSON.stringify({ kbps }) },
+      instanceId === 'self' ? 'local' : instanceId,
+    ),
+  instancePauseJob: (instanceId: string, jobId: string) =>
+    req<JobView>(
+      `/queue/${jobId}/pause`,
+      { method: 'POST' },
+      instanceId === 'self' ? 'local' : instanceId,
+    ),
+  instanceResumeJob: (instanceId: string, jobId: string) =>
+    req<JobView>(
+      `/queue/${jobId}/resume`,
+      { method: 'POST' },
+      instanceId === 'self' ? 'local' : instanceId,
+    ),
+  instanceDeleteJob: (instanceId: string, jobId: string, deleteFiles = true) =>
+    req(
+      `/queue/${jobId}?delete_files=${deleteFiles}`,
+      { method: 'DELETE' },
+      instanceId === 'self' ? 'local' : instanceId,
+    ),
+  instanceRetryHistory: (instanceId: string, histId: string) =>
+    req(
+      `/history/${histId}/retry`,
+      { method: 'POST', body: JSON.stringify({ password: null }) },
+      instanceId === 'self' ? 'local' : instanceId,
+    ),
+  instanceDeleteHistory: (instanceId: string, histId: string, deleteFiles = false) =>
+    req(
+      `/history/${histId}?delete_files=${deleteFiles}`,
+      { method: 'DELETE' },
+      instanceId === 'self' ? 'local' : instanceId,
+    ),
+  instanceApplyUpdate: (instanceId: string, waitForIdle = true) =>
+    req<UpdateStatus>(
+      '/system/updates/apply',
+      { method: 'POST', body: JSON.stringify({ wait_for_idle: waitForIdle }) },
+      instanceId === 'self' ? 'local' : instanceId,
+    ),
 
   getConfig: () => req<AppConfig>('/config'),
   patchConfig: (

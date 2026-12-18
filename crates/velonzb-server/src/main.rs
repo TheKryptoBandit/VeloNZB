@@ -836,4 +836,176 @@ mod tests {
         assert_eq!(manifest["name"], "VeloNZB 4K");
         assert_eq!(manifest["short_name"], "VeloNZB 4K");
     }
+
+    #[tokio::test]
+    async fn shared_fleet_overview_and_sibling_proxy_end_to_end() {
+        // Spin up sibling instance B with UI auth enabled so proxy must inject X-Api-Key
+        let tmp_b = tempfile::tempdir().unwrap();
+        let cfg_b_path = tmp_b.path().join("config.toml");
+        let mut cfg_b = AppConfig::default();
+        cfg_b.http.api_key = "moviessecretkey999".into();
+        cfg_b.http.require_auth_for_ui = true;
+        cfg_b.set_tab_title("VeloNZB Movies");
+        cfg_b.paths.data_dir = tmp_b.path().join("data");
+        cfg_b.paths.incomplete_dir = tmp_b.path().join("inc");
+        cfg_b.paths.complete_dir = tmp_b.path().join("cmp");
+        cfg_b.paths.nzb_backup_dir = tmp_b.path().join("bak");
+        cfg_b.paths.scripts_dir = tmp_b.path().join("scripts");
+        cfg_b.paths.watched_dir = tmp_b.path().join("watch");
+        cfg_b.save(&cfg_b_path).unwrap();
+        let mgr_b = DownloadManager::new(cfg_b_path, cfg_b).unwrap();
+
+        let nzb_bytes = br#"<?xml version="1.0"?><nzb><file poster="p" date="1760000000" subject='"movie.mkv" yEnc (1/1)'><groups><group>alt.test</group></groups><segments><segment bytes="4096" number="1">m1@test</segment></segments></file></nzb>"#;
+        let movie_job = mgr_b
+            .add_nzb_bytes(
+                nzb_bytes,
+                "Dune.2021.2160p.nzb",
+                velonzb_core::models::AddNzbOptions {
+                    category: Some("movies".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let app_b = build_app(Arc::clone(&mgr_b), "");
+        let srv_b = tokio::spawn(async move {
+            let _ = axum::serve(listener_b, app_b).await;
+        });
+
+        // Create primary instance A pointing to sibling B
+        let tmp_a = tempfile::tempdir().unwrap();
+        let cfg_a_path = tmp_a.path().join("config.toml");
+        let mut cfg_a = AppConfig::default();
+        cfg_a.http.api_key = "tvsecretkey111".into();
+        cfg_a.set_tab_title("VeloNZB TV");
+        cfg_a.paths.data_dir = tmp_a.path().join("data");
+        cfg_a.paths.incomplete_dir = tmp_a.path().join("inc");
+        cfg_a.paths.complete_dir = tmp_a.path().join("cmp");
+        cfg_a.paths.nzb_backup_dir = tmp_a.path().join("bak");
+        cfg_a.paths.scripts_dir = tmp_a.path().join("scripts");
+        cfg_a.paths.watched_dir = tmp_a.path().join("watch");
+        cfg_a.instances.push(velonzb_core::config::SiblingInstanceConfig {
+            id: "movies".into(),
+            name: "Movies".into(),
+            url: format!("http://{addr_b}"),
+            web_url: format!("http://{addr_b}"),
+            api_key: "moviessecretkey999".into(),
+            enabled: true,
+        });
+        cfg_a.save(&cfg_a_path).unwrap();
+        let mgr_a = DownloadManager::new(cfg_a_path, cfg_a).unwrap();
+        let app_a = build_app(Arc::clone(&mgr_a), "");
+
+        // 1. Aggregated fleet overview returns self + sibling + merged queue
+        let r = app_a
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/instances/overview")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let ov = read_json(r).await;
+        assert_eq!(ov["online_count"], 2);
+        assert_eq!(ov["total_count"], 2);
+        assert_eq!(ov["combined_queue_count"], 1);
+        assert_eq!(ov["instances"][0]["name"], "VeloNZB TV");
+        assert_eq!(ov["instances"][1]["name"], "VeloNZB Movies");
+        assert_eq!(ov["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(ov["jobs"][0]["instance_id"], "movies");
+        assert_eq!(ov["jobs"][0]["job"]["id"], movie_job.id);
+
+        // 2. Fleet-wide pause-all & resume-all control both A and B
+        let r = app_a
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/instances/pause-all")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(mgr_a.is_paused());
+        assert!(mgr_b.is_paused());
+
+        let r = app_a
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/instances/resume-all")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(!mgr_a.is_paused());
+        assert!(!mgr_b.is_paused());
+
+        // 3. Server-side sibling proxy injects B's API key & forwards GET + POST mutations
+        let r = app_a
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/instances/movies/proxy/system/info")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(read_json(r).await["tab_title"], "VeloNZB Movies");
+
+        let r = app_a
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/instances/movies/proxy/queue/{}/pause", movie_job.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(read_json(r).await["status"], "paused");
+
+        // 4. Security: proxy blocks traversal, auth routes, nested proxy chains, and hop loops
+        for bad_uri in [
+            "/api/v1/instances/movies/proxy/auth/login",
+            "/api/v1/instances/movies/proxy/instances/other/proxy/system/info",
+        ] {
+            let r = app_a
+                .clone()
+                .oneshot(Request::builder().uri(bad_uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_uri}");
+        }
+        assert!(fleet::sanitize_proxy_subpath("../secret").is_err());
+        let r = app_a
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/instances/movies/proxy/system/info")
+                    .header("x-velonzb-proxy-hop", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+        srv_b.abort();
+    }
 }

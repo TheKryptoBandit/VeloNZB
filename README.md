@@ -35,7 +35,7 @@ VeloNZB is engineered as a fast, low-overhead drop-in replacement for SABnzbd (`
 | **Auth / SSO** | PBKDF2-HMAC-SHA256 login (`HttpOnly` signed cookies) + trusted reverse-proxy headers (`Remote-User` / `X-Auth-Request-User`) | Basic HTTP / form auth |
 | **Web UI** | Real-time WebSocket React 19 SPA, installable **PWA**, customizable themes/widgets, live password-prompt toast | Polling template UI |
 
-> **Honest status note (`v0.4.x`):** VeloNZB has been verified on real Usenet feeds and automated test suites, including graceful runtime SSE2 fallback and live NNTP auto-pipeline fallback. Running it side-by-side with SABnzbd first (see [Side-by-Side Testing](#side-by-side-testing-in-an-existing-stack)) is recommended before fully retiring a long-running setup.
+> **Honest status note (`v0.5.x`):** VeloNZB has been verified on real Usenet feeds and automated test suites, including graceful runtime SSE2 fallback and live NNTP auto-pipeline fallback. Running it side-by-side with SABnzbd first (see [Side-by-Side Testing](#side-by-side-testing-in-an-existing-stack)) is recommended before fully retiring a long-running setup.
 
 ---
 
@@ -61,7 +61,7 @@ VeloNZB is engineered as a fast, low-overhead drop-in replacement for SABnzbd (`
 - **Full Automation Suite** — Visual Rule Engine, RSS/Atom/Newznab feed watchers with dry-run preview, 7×24 weekly bandwidth scheduler, signed webhooks (Discord, Slack, Gotify, Pushover, generic JSON with HMAC-SHA256), watched folders, and SABnzbd-compatible post-processing scripts (`SAB_NZO_ID`, `SAB_FINAL_NAME`, `SAB_COMPLETE_DIR`, etc.).
 - **Customizable SPA + Installable PWA** — 6 curated themes (`Obsidian Neon`, `Midnight Amber`, `Nordic Slate`, `Terminal Emerald`, `Crimson Forge`, `Daylight Crisp`), live color pickers, border-radius & density controls, 3 navigation layouts, draggable dashboard widgets, `Ctrl+K` command palette, desktop notifications, and an interactive floating prompt when an encrypted archive needs a password mid-download.
 - **Historical Server Analytics** — SQLite WAL-backed daily byte usage, article completion %, average latency, and block-account burn-rate / ETA (`7d`, `14d`, `30d`).
-- **Verified In-App Self-Updates & Multi-Instance Fleet Switcher** — Check GitHub Releases from **Settings → Updates**, apply SHA-256 verified native Linux (`amd64`/`arm64`) binary updates (or auto-update when idle) with automatic crash rollback, and link sibling VeloNZB containers in **Settings → Instances** for combined header speed/queue totals, 1-click switching, and **Update All Instances**.
+- **Verified In-App Self-Updates & Shared Fleet Dashboard** — Check GitHub Releases from **Settings → Updates**, apply SHA-256 verified native Linux (`amd64`/`arm64`) binary updates (or auto-update when idle) with automatic crash rollback, and link sibling VeloNZB containers in **Settings → Instances** for a unified **Shared Fleet Dashboard** (combined throughput graph, merged live queue & history, fleet-wide Pause/Resume & **Update All**) plus seamless **in-tab instance switching** via server-side API proxying.
 
 ---
 

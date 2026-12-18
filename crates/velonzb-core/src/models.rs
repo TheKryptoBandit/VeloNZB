@@ -572,3 +572,63 @@ pub struct InstanceActionResult {
     pub ok: bool,
     pub message: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetInstanceSummary {
+    pub id: String,
+    pub is_self: bool,
+    pub name: String,
+    pub url: String,
+    pub web_url: String,
+    pub online: bool,
+    pub version: Option<String>,
+    pub speed_bps: u64,
+    pub speed_limit_kbps: u64,
+    pub paused: bool,
+    pub postproc_paused: bool,
+    pub queue_count: usize,
+    pub queue_remaining_bytes: u64,
+    pub active_connections: usize,
+    pub total_connections: usize,
+    pub disk_write_bps: u64,
+    pub incomplete_free_bytes: u64,
+    pub incomplete_total_bytes: u64,
+    pub complete_free_bytes: u64,
+    pub complete_total_bytes: u64,
+    pub update_available: Option<String>,
+    pub day_bytes: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetJobItem {
+    pub instance_id: String,
+    pub instance_name: String,
+    pub is_self: bool,
+    pub job: JobView,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetHistoryItem {
+    pub instance_id: String,
+    pub instance_name: String,
+    pub is_self: bool,
+    pub record: HistoryRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetOverview {
+    pub timestamp: i64,
+    pub combined_speed_bps: u64,
+    pub combined_disk_write_bps: u64,
+    pub combined_queue_count: usize,
+    pub combined_queue_remaining_bytes: u64,
+    pub combined_active_connections: usize,
+    pub combined_total_connections: usize,
+    pub combined_day_bytes: u64,
+    pub online_count: usize,
+    pub total_count: usize,
+    pub instances: Vec<FleetInstanceSummary>,
+    pub jobs: Vec<FleetJobItem>,
+    pub recent_history: Vec<FleetHistoryItem>,
+}

@@ -5,6 +5,13 @@ All notable changes to **VeloNZB** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-18
+
+### Added
+- **Unified Shared Fleet Dashboard (`Fleet` page):** Dedicated single-pane dashboard aggregating live telemetry, rolling 2-minute combined & per-instance throughput graphs, instance health/storage cards, a **Unified Live Queue** (with instance filter pills, search, PAR2 margin meters, and working inline Pause/Resume/Delete across every linked instance), and **Unified Recent History** (chronologically merged with inline Retry & Delete across instances), plus **Pause All / Resume All**, per-instance quick speed limits, **Add NZB to Instance**, and **Update All Instances**.
+- **Seamless In-Tab Instance Switching (Server-Side Fleet Proxy):** Clicking any linked sibling in the header Fleet Switcher or clicking **Manage** on a Fleet card switches your active browser tab directly into that sibling's full Dashboard, Queue, History, Servers, Rules, Automation, and Settings via a secure server-side reverse proxy (`ANY /api/v1/instances/{id}/proxy/{*rest}`) that injects sibling `X-Api-Key` credentials server-side (never exposing keys to the browser), enforces path-traversal & loop-hop protection, and streams live updates without opening a second tab.
+- **Fleet Aggregator & Bulk Control API:** Added `GET /api/v1/instances/overview`, `POST /api/v1/instances/pause-all`, `POST /api/v1/instances/resume-all`, and `ANY /api/v1/instances/{id}/proxy/{*rest}` backed by pooled HTTP keep-alive clients, plus keyboard shortcut `G F` and `Ctrl+K` **Go to Shared Fleet Dashboard**.
+
 ## [0.4.0] - 2026-12-18
 
 ### Added

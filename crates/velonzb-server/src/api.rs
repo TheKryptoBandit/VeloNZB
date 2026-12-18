@@ -4,7 +4,7 @@ use axum::extract::{Multipart, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{get, patch, post, put};
+use axum::routing::{any, get, patch, post, put};
 use axum::Router;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -102,12 +102,16 @@ pub fn build_api_router(mgr: Arc<DownloadManager>) -> Router<Arc<DownloadManager
         .route("/webhooks/{id}/test", post(webhooks_test))
         // Watched folders
         .route("/watched-folders", get(watched_get).put(watched_put))
-        // Linked sibling instances (fleet switcher)
+        // Linked sibling instances (shared fleet dashboard & proxy)
         .route("/instances", get(instances_get).put(instances_put))
         .route("/instances/status", get(instances_status))
+        .route("/instances/overview", get(instances_overview))
         .route("/instances/test", post(instances_test))
         .route("/instances/check-updates", post(instances_check_updates))
         .route("/instances/update-all", post(instances_update_all))
+        .route("/instances/pause-all", post(instances_pause_all))
+        .route("/instances/resume-all", post(instances_resume_all))
+        .route("/instances/{id}/proxy/{*rest}", any(instances_proxy))
         // Config & UI prefs
         .route("/config", get(config_get).patch(config_patch))
         .route("/config/rotate-keys", post(config_rotate_keys))
@@ -1342,6 +1346,34 @@ async fn instances_put(
 
 async fn instances_status(State(mgr): State<Arc<DownloadManager>>) -> impl IntoResponse {
     Json(fleet::fleet_status(&mgr).await)
+}
+
+#[derive(Deserialize)]
+struct FleetOverviewQuery {
+    history_limit: Option<usize>,
+}
+
+async fn instances_overview(
+    State(mgr): State<Arc<DownloadManager>>,
+    Query(q): Query<FleetOverviewQuery>,
+) -> impl IntoResponse {
+    Json(fleet::fleet_overview(&mgr, q.history_limit.unwrap_or(25)).await)
+}
+
+async fn instances_pause_all(State(mgr): State<Arc<DownloadManager>>) -> impl IntoResponse {
+    Json(fleet::fleet_set_paused_all(&mgr, true).await)
+}
+
+async fn instances_resume_all(State(mgr): State<Arc<DownloadManager>>) -> impl IntoResponse {
+    Json(fleet::fleet_set_paused_all(&mgr, false).await)
+}
+
+async fn instances_proxy(
+    State(mgr): State<Arc<DownloadManager>>,
+    Path((id, rest)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    fleet::proxy_to_sibling(&mgr, &id, &rest, req).await
 }
 
 async fn instances_test(

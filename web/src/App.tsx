@@ -1,14 +1,17 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  ArrowLeft,
   Clock,
   Command,
   Download,
+  ExternalLink,
   FileUp,
   Filter,
   History as HistoryIcon,
   KeyRound,
   LogOut,
+  Network,
   Palette,
   Pause,
   Pencil,
@@ -21,7 +24,12 @@ import {
   WifiOff,
   Zap,
 } from 'lucide-react';
-import { api, getStoredApiKey, setStoredApiKey } from './api/client';
+import {
+  api,
+  getStoredApiKey,
+  setActiveInstanceId,
+  setStoredApiKey,
+} from './api/client';
 import type {
   AuthStatus,
   CategoryConfig,
@@ -45,6 +53,7 @@ import { ToastHost, type ToastItem } from './components/ToastHost';
 import { Automation } from './pages/Automation';
 import { Customize } from './pages/Customize';
 import { Dashboard } from './pages/Dashboard';
+import { Fleet } from './pages/Fleet';
 import { History } from './pages/History';
 import { Queue } from './pages/Queue';
 import { Rules } from './pages/Rules';
@@ -107,6 +116,21 @@ export const App: React.FC = () => {
   const [scripts, setScripts] = useState<string[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [siblings, setSiblings] = useState<InstanceLiveStatus[]>([]);
+  const [activeInstanceId, setActiveInstanceIdState] = useState<string | null>(null);
+  const activeInstanceRef = useRef<string | null>(null);
+  const [localStats, setLocalStats] = useState<{
+    speedBps: number;
+    paused: boolean;
+    queueCount: number;
+    version: string;
+    updateAvailable: string | null;
+  }>({
+    speedBps: 0,
+    paused: false,
+    queueCount: 0,
+    version: '0.5.0',
+    updateAvailable: null,
+  });
 
   const [addOpen, setAddOpen] = useState(false);
   const [droppedFiles, setDroppedFiles] = useState<File[]>([]);
@@ -169,6 +193,39 @@ export const App: React.FC = () => {
     [prefs, updatePrefs, toast],
   );
 
+  const hydrateActiveInstance = useCallback(async (expectedInstanceId: string | null) => {
+    const [info, th, q, hist, srv, cats, sc, lg] = await Promise.all([
+      api.systemInfo(),
+      api.systemTelemetry(),
+      api.getQueue(),
+      api.getHistory({ limit: 8 }),
+      api.getServers(),
+      api.getCategories(),
+      api.systemScripts(),
+      api.systemLogs(250),
+    ]);
+    if (activeInstanceRef.current !== expectedInstanceId) return;
+    setSysInfo(info);
+    setTelemetryHistory(th);
+    const latestTel = th.length > 0 ? th[th.length - 1] : null;
+    setTelemetry(latestTel);
+    setQueue(q.jobs);
+    setRecentHistory(hist.items);
+    setServers(srv.stats);
+    setCategories(cats);
+    setScripts(sc);
+    setLogs(lg);
+    if (expectedInstanceId === null) {
+      setLocalStats({
+        speedBps: latestTel?.speed_bps ?? 0,
+        paused: latestTel?.paused ?? info.paused ?? false,
+        queueCount: q.jobs.length,
+        version: info.version || '0.5.0',
+        updateAvailable: info.update_available ?? null,
+      });
+    }
+  }, []);
+
   const hydrate = useCallback(async () => {
     try {
       const aStat = await api.authStatus().catch(() => null);
@@ -181,31 +238,22 @@ export const App: React.FC = () => {
           return;
         }
       }
-      const [info, th, q, hist, srv, cats, sc, lg, remoteUi, sibStatus] = await Promise.all([
-        api.systemInfo(),
-        api.systemTelemetry(),
-        api.getQueue(),
-        api.getHistory({ limit: 8 }),
-        api.getServers(),
-        api.getCategories(),
-        api.systemScripts(),
-        api.systemLogs(250),
+      const targetId = activeInstanceRef.current;
+      const [localInfo, remoteUi, sibStatus] = await Promise.all([
+        api.localSystemInfo(),
         api.getUi(),
         api.getInstancesStatus().catch(() => [] as InstanceLiveStatus[]),
       ]);
       setAuthNeeded(false);
-      setSysInfo(info);
-      if (!loadedVersionRef.current && info.version) {
-        loadedVersionRef.current = info.version;
+      if (!loadedVersionRef.current && localInfo.version) {
+        loadedVersionRef.current = localInfo.version;
       }
-      setTelemetryHistory(th);
-      if (th.length > 0) setTelemetry(th[th.length - 1]);
-      setQueue(q.jobs);
-      setRecentHistory(hist.items);
-      setServers(srv.stats);
-      setCategories(cats);
-      setScripts(sc);
-      setLogs(lg);
+      setLocalStats((prev) => ({
+        ...prev,
+        version: localInfo.version || prev.version,
+        paused: localInfo.paused,
+        updateAvailable: localInfo.update_available ?? null,
+      }));
       setSiblings(sibStatus);
       if (remoteUi && Object.keys(remoteUi).length > 0) {
         const merged = mergeUiPrefs(remoteUi);
@@ -213,12 +261,42 @@ export const App: React.FC = () => {
         applyUiPrefsToDom(merged);
         saveLocalUiPrefs(merged);
       }
+      await hydrateActiveInstance(targetId);
     } catch (e) {
       if (e instanceof Error && e.message === 'UNAUTHORIZED') {
         setAuthNeeded(true);
       }
     }
-  }, []);
+  }, [hydrateActiveInstance]);
+
+  const selectInstance = useCallback(
+    (nextId: string | null, targetPage?: PageId) => {
+      const normalized = nextId && nextId !== 'self' ? nextId : null;
+      const changed = normalized !== activeInstanceRef.current;
+      if (changed) {
+        activeInstanceRef.current = normalized;
+        setActiveInstanceId(normalized);
+        setActiveInstanceIdState(normalized);
+        setTelemetry(null);
+        setTelemetryHistory([]);
+        setQueue([]);
+        setRecentHistory([]);
+        setServers([]);
+        setLogs([]);
+        setPasswordPrompts([]);
+        setHistorySignal((n) => n + 1);
+        hydrateActiveInstance(normalized).catch((e) => {
+          toast('error', e instanceof Error ? e.message : 'Failed loading sibling instance');
+        });
+      }
+      if (targetPage) {
+        setPage(targetPage);
+      } else {
+        setPage((cur) => (cur === 'fleet' ? 'dashboard' : cur));
+      }
+    },
+    [hydrateActiveInstance, toast],
+  );
 
   const refreshFleet = useCallback(async () => {
     try {
@@ -315,6 +393,61 @@ export const App: React.FC = () => {
     return () => window.clearInterval(id);
   }, [authNeeded, hasSiblings, refreshFleet]);
 
+  // Live polling when controlling a remote sibling instance in-tab via Fleet Proxy
+  useEffect(() => {
+    if (authNeeded || !activeInstanceId || page === 'fleet') return;
+    let alive = true;
+    let inFlight = false;
+    let tick = 0;
+
+    const poll = async () => {
+      if (!alive || inFlight || activeInstanceRef.current !== activeInstanceId) return;
+      inFlight = true;
+      tick++;
+      try {
+        const [latestArr, q, srv] = await Promise.all([
+          api.systemTelemetryLatest(),
+          api.getQueue(),
+          api.getServers(),
+        ]);
+        if (!alive || activeInstanceRef.current !== activeInstanceId) return;
+        const snap = latestArr.length > 0 ? latestArr[latestArr.length - 1] : null;
+        if (snap) {
+          setTelemetry(snap);
+          setTelemetryHistory((prev) => {
+            if (prev.length > 0 && prev[prev.length - 1].timestamp === snap.timestamp) {
+              return [...prev.slice(0, -1), snap];
+            }
+            return [...prev.slice(-299), snap];
+          });
+        }
+        setQueue(q.jobs);
+        setServers(srv.stats);
+        if (tick % 4 === 0 || logsOpen) {
+          const [info, hist, lg] = await Promise.all([
+            api.systemInfo().catch(() => null),
+            api.getHistory({ limit: 8 }).catch(() => null),
+            logsOpen ? api.systemLogs(250).catch(() => null) : Promise.resolve(null),
+          ]);
+          if (!alive || activeInstanceRef.current !== activeInstanceId) return;
+          if (info) setSysInfo(info);
+          if (hist) setRecentHistory(hist.items);
+          if (lg) setLogs(lg);
+        }
+      } catch {
+        // transient sibling poll failure
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const timer = window.setInterval(poll, 1500);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [authNeeded, activeInstanceId, page, logsOpen]);
+
   // Resilient WebSocket telemetry stream
   useEffect(() => {
     if (authNeeded) return;
@@ -335,7 +468,7 @@ export const App: React.FC = () => {
         retryMs = 800;
         if (wsConnectedOnceRef.current) {
           api
-            .systemInfo()
+            .localSystemInfo()
             .then((info) => {
               if (
                 loadedVersionRef.current &&
@@ -349,7 +482,15 @@ export const App: React.FC = () => {
                   return;
                 }
               }
-              setSysInfo(info);
+              setLocalStats((prev) => ({
+                ...prev,
+                version: info.version || prev.version,
+                paused: info.paused,
+                updateAvailable: info.update_available ?? null,
+              }));
+              if (activeInstanceRef.current === null) {
+                setSysInfo(info);
+              }
               hydrate();
             })
             .catch(() => {});
@@ -361,17 +502,30 @@ export const App: React.FC = () => {
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data) as { type: string; data: unknown };
+          const viewingLocal = activeInstanceRef.current === null;
           switch (msg.type) {
             case 'telemetry': {
               const snap = msg.data as TelemetrySnapshot;
-              setTelemetry(snap);
-              setTelemetryHistory((prev) => [...prev.slice(-299), snap]);
+              setLocalStats((prev) => ({
+                ...prev,
+                speedBps: snap.speed_bps,
+                paused: snap.paused,
+                queueCount: snap.queue_count,
+              }));
+              if (viewingLocal) {
+                setTelemetry(snap);
+                setTelemetryHistory((prev) => [...prev.slice(-299), snap]);
+              }
               break;
             }
-            case 'queue_snapshot':
-              setQueue(msg.data as JobView[]);
+            case 'queue_snapshot': {
+              const jobs = msg.data as JobView[];
+              setLocalStats((prev) => ({ ...prev, queueCount: jobs.length }));
+              if (viewingLocal) setQueue(jobs);
               break;
+            }
             case 'job_updated': {
+              if (!viewingLocal) break;
               const job = msg.data as JobView;
               setQueue((prev) => {
                 const idx = prev.findIndex((x) => x.id === job.id);
@@ -383,16 +537,25 @@ export const App: React.FC = () => {
               break;
             }
             case 'job_removed': {
+              if (!viewingLocal) break;
               const { id } = msg.data as { id: string };
               setQueue((prev) => prev.filter((x) => x.id !== id));
               break;
             }
             case 'history_added': {
               const rec = msg.data as HistoryRecord;
-              setRecentHistory((prev) => [rec, ...prev.filter((x) => x.id !== rec.id)].slice(0, 12));
-              setHistorySignal((n) => n + 1);
-              setPasswordPrompts((prev) => prev.filter((p) => p.job_id !== rec.id));
-              api.systemInfo().then(setSysInfo).catch(() => {});
+              if (viewingLocal) {
+                setRecentHistory((prev) => [rec, ...prev.filter((x) => x.id !== rec.id)].slice(0, 12));
+                setHistorySignal((n) => n + 1);
+                setPasswordPrompts((prev) => prev.filter((p) => p.job_id !== rec.id));
+                api.localSystemInfo().then((info) => {
+                  if (activeInstanceRef.current === null) setSysInfo(info);
+                  setLocalStats((prev) => ({
+                    ...prev,
+                    updateAvailable: info.update_available ?? null,
+                  }));
+                }).catch(() => {});
+              }
               if (
                 desktopNotifRef.current &&
                 'Notification' in window &&
@@ -417,9 +580,11 @@ export const App: React.FC = () => {
             }
             case 'password_required': {
               const item = msg.data as PasswordPromptItem;
-              setPasswordPrompts((prev) =>
-                prev.some((x) => x.job_id === item.job_id) ? prev : [...prev, item],
-              );
+              if (viewingLocal) {
+                setPasswordPrompts((prev) =>
+                  prev.some((x) => x.job_id === item.job_id) ? prev : [...prev, item],
+                );
+              }
               if (
                 desktopNotifRef.current &&
                 'Notification' in window &&
@@ -439,9 +604,10 @@ export const App: React.FC = () => {
               break;
             }
             case 'servers_updated':
-              setServers(msg.data as ServerRuntimeStats[]);
+              if (viewingLocal) setServers(msg.data as ServerRuntimeStats[]);
               break;
             case 'log': {
+              if (!viewingLocal) break;
               const entry = msg.data as LogEntry;
               setLogs((prev) => [...prev.slice(-499), entry]);
               break;
@@ -515,6 +681,7 @@ export const App: React.FC = () => {
       if (chordRef.current && chordRef.current.key === 'g' && Date.now() - chordRef.current.at < 900) {
         chordRef.current = null;
         const map: Record<string, PageId> = {
+          ...(siblings.length > 0 ? { f: 'fleet' as PageId } : {}),
           d: 'dashboard',
           q: 'queue',
           h: 'history',
@@ -547,7 +714,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [telemetry?.paused]);
+  }, [telemetry?.paused, siblings.length]);
 
   // Global drag-and-drop NZB files anywhere on viewport
   useEffect(() => {
@@ -693,6 +860,20 @@ export const App: React.FC = () => {
   const isRail = prefs.sidebarStyle === 'rail';
   const customTabTitle = sanitizeTabTitle(prefs.tabTitle);
   const effectiveTitle = resolveTabTitle(prefs.tabTitle);
+  const activeSibling = activeInstanceId
+    ? siblings.find((s) => s.id === activeInstanceId) || null
+    : null;
+  const activeInstanceName = activeSibling
+    ? activeSibling.tab_title || activeSibling.name
+    : effectiveTitle;
+  const navItems =
+    siblings.length > 0
+      ? [{ id: 'fleet' as PageId, label: 'Fleet', icon: Network }, ...NAV_ITEMS]
+      : NAV_ITEMS;
+  const fleetOnlineCount = 1 + siblings.filter((s) => s.online).length;
+  const fleetTotalCount = 1 + siblings.length;
+  const fleetHasUpdate =
+    Boolean(localStats.updateAvailable) || siblings.some((s) => s.online && Boolean(s.update_available));
 
   const brand = (
     <div className="group flex items-center gap-2.5 px-1 min-w-0 max-w-[220px]">
@@ -717,7 +898,7 @@ export const App: React.FC = () => {
               {effectiveTitle}
             </span>
             <span className="text-[10px] font-mono opacity-55 shrink-0">
-              v{sysInfo?.version || '0.4.0'}
+              v{localStats.version || sysInfo?.version || '0.5.0'}
             </span>
             <button
               type="button"
@@ -751,7 +932,7 @@ export const App: React.FC = () => {
           <div className="mb-5">{brand}</div>
 
           <nav className="flex-1 space-y-1 w-full">
-            {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+            {navItems.map(({ id, label, icon: Icon }) => {
               const active = page === id;
               return (
                 <button
@@ -773,6 +954,20 @@ export const App: React.FC = () => {
                 >
                   <Icon className="h-4 w-4 shrink-0" />
                   {!isRail && <span className="truncate">{label}</span>}
+                  {!isRail && id === 'fleet' && (
+                    <span
+                      className="ml-auto velo-badge !text-[10px] !py-0 tabular-nums"
+                      style={{
+                        backgroundColor: 'var(--velo-elevated)',
+                        color: fleetHasUpdate ? '#34d399' : 'var(--velo-accent)',
+                      }}
+                    >
+                      {fleetOnlineCount}/{fleetTotalCount}
+                    </span>
+                  )}
+                  {isRail && id === 'fleet' && fleetHasUpdate && (
+                    <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-emerald-400" />
+                  )}
                   {!isRail && id === 'queue' && queue.length > 0 && (
                     <span
                       className="ml-auto velo-badge !text-[10px] !py-0"
@@ -815,7 +1010,12 @@ export const App: React.FC = () => {
                 <div className="flex items-center justify-between">
                   <span style={{ color: 'var(--velo-muted)' }}>Stream</span>
                   <span className="flex items-center gap-1 font-medium">
-                    {wsConnected ? (
+                    {activeSibling ? (
+                      <>
+                        <Network className="h-3 w-3 text-sky-400" />
+                        <span className="text-sky-400">Proxy</span>
+                      </>
+                    ) : wsConnected ? (
                       <>
                         <Wifi className="h-3 w-3 text-emerald-400" />
                         <span className="text-emerald-400">Live</span>
@@ -861,7 +1061,7 @@ export const App: React.FC = () => {
             <div className={isTopNav ? 'block' : 'md:hidden'}>{brand}</div>
             {isTopNav && (
               <nav className="hidden lg:flex items-center gap-1 ml-2">
-                {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+                {navItems.map(({ id, label, icon: Icon }) => {
                   const active = page === id;
                   return (
                     <button
@@ -895,18 +1095,22 @@ export const App: React.FC = () => {
               <kbd className="ml-2 font-mono text-[10px] opacity-60">Ctrl K</kbd>
             </button>
             <InstanceSwitcher
-              currentName={effectiveTitle}
-              currentVersion={sysInfo?.version || '0.4.0'}
-              currentSpeedBps={speedBps}
-              currentPaused={paused}
-              currentQueueCount={queue.length}
-              currentUpdateAvailable={sysInfo?.update_available ?? null}
+              localName={effectiveTitle}
+              localVersion={localStats.version || '0.5.0'}
+              localSpeedBps={localStats.speedBps}
+              localPaused={localStats.paused}
+              localQueueCount={localStats.queueCount}
+              localUpdateAvailable={localStats.updateAvailable}
+              activeInstanceId={activeInstanceId}
+              onFleetPage={page === 'fleet'}
               siblings={siblings}
               speedUnit={prefs.speedUnit}
+              onOpenFleetDashboard={() => setPage('fleet')}
+              onSelectInstance={(id) => selectInstance(id)}
               onRefreshFleet={refreshFleet}
               onManageInstances={() => {
                 setSettingsTab('instances');
-                setPage('settings');
+                selectInstance(null, 'settings');
               }}
               onToast={toast}
             />
@@ -983,7 +1187,7 @@ export const App: React.FC = () => {
 
           {/* Mobile navigation strip */}
           <nav className="flex md:hidden w-full overflow-x-auto gap-1 pt-1 pb-0.5">
-            {NAV_ITEMS.map(({ id, label, icon: Icon }) => (
+            {navItems.map(({ id, label, icon: Icon }) => (
               <button
                 key={id}
                 onClick={() => setPage(id)}
@@ -999,12 +1203,87 @@ export const App: React.FC = () => {
           </nav>
         </header>
 
+        {/* Remote Sibling Context Bar when controlling a linked instance in-tab */}
+        {activeSibling && page !== 'fleet' && (
+          <div
+            className="border-b px-4 md:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+            style={{
+              backgroundColor: 'color-mix(in srgb, var(--velo-accent-2) 12%, var(--velo-surface))',
+              borderColor: 'color-mix(in srgb, var(--velo-accent-2) 32%, var(--velo-border))',
+            }}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="h-2 w-2 rounded-full bg-sky-400 shrink-0" />
+              <span style={{ color: 'var(--velo-muted)' }}>Controlling remote instance:</span>
+              <strong className="truncate">{activeInstanceName}</strong>
+              {sysInfo?.version && (
+                <span className="font-mono text-[11px] opacity-70">v{sysInfo.version}</span>
+              )}
+              <span
+                className="velo-badge !text-[10px] !py-0 hidden sm:inline"
+                style={{
+                  backgroundColor: 'color-mix(in srgb, var(--velo-accent-2) 18%, transparent)',
+                  color: 'var(--velo-text)',
+                }}
+              >
+                In-Tab Fleet Proxy
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setPage('fleet')}
+                className="velo-btn !py-1 !px-2 !text-[11px]"
+              >
+                <Network className="h-3 w-3" /> Shared Fleet
+              </button>
+              <button
+                type="button"
+                onClick={() => selectInstance(null)}
+                className="velo-btn !py-1 !px-2 !text-[11px]"
+              >
+                <ArrowLeft className="h-3 w-3" /> Back to {effectiveTitle}
+              </button>
+              {(activeSibling.web_url || activeSibling.url) && (
+                <a
+                  href={activeSibling.web_url || activeSibling.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="velo-btn !p-1"
+                  title={`Pop out ${activeInstanceName} in a new tab`}
+                >
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              )}
+            </div>
+          </div>
+        )}
+
         <main
           className="flex-1 p-4 md:p-6 max-w-[1600px] w-full mx-auto"
           style={{ paddingBottom: logsOpen ? '42vh' : '2.5rem' }}
         >
+          {page === 'fleet' && (
+            <Fleet
+              speedUnit={prefs.speedUnit}
+              refreshGlow={prefs.refreshGlow}
+              onSelectInstance={(id, targetPage) => selectInstance(id, targetPage)}
+              onAddNzbForInstance={(id) => {
+                selectInstance(id, 'fleet');
+                setDroppedFiles([]);
+                setAddOpen(true);
+              }}
+              onManageInstances={() => {
+                setSettingsTab('instances');
+                selectInstance(null, 'settings');
+              }}
+              onFleetMutated={refreshFleet}
+              onToast={toast}
+            />
+          )}
           {page === 'dashboard' && (
             <Dashboard
+              key={activeInstanceId ?? 'self'}
               telemetry={telemetry}
               telemetryHistory={telemetryHistory}
               queue={queue}
@@ -1036,6 +1315,7 @@ export const App: React.FC = () => {
           )}
           {page === 'queue' && (
             <Queue
+              key={activeInstanceId ?? 'self'}
               queue={queue}
               paused={paused}
               postprocPaused={telemetry?.postproc_paused ?? false}
@@ -1052,6 +1332,7 @@ export const App: React.FC = () => {
           )}
           {page === 'history' && (
             <History
+              key={activeInstanceId ?? 'self'}
               categories={categories}
               servers={servers}
               speedUnit={prefs.speedUnit}
@@ -1060,17 +1341,34 @@ export const App: React.FC = () => {
             />
           )}
           {page === 'servers' && (
-            <Servers liveStats={servers} speedUnit={prefs.speedUnit} onToast={toast} />
+            <Servers
+              key={activeInstanceId ?? 'self'}
+              liveStats={servers}
+              speedUnit={prefs.speedUnit}
+              onToast={toast}
+            />
           )}
           {page === 'rules' && (
-            <Rules categories={categories} scripts={scripts} onToast={toast} />
+            <Rules
+              key={activeInstanceId ?? 'self'}
+              categories={categories}
+              scripts={scripts}
+              onToast={toast}
+            />
           )}
-          {page === 'automation' && <Automation categories={categories} onToast={toast} />}
+          {page === 'automation' && (
+            <Automation
+              key={activeInstanceId ?? 'self'}
+              categories={categories}
+              onToast={toast}
+            />
+          )}
           {page === 'customize' && (
             <Customize prefs={prefs} onChange={updatePrefs} onToast={toast} />
           )}
           {page === 'settings' && (
             <Settings
+              key={activeInstanceId ?? 'self'}
               initialTab={settingsTab}
               onConfigSaved={refreshMeta}
               onToast={toast}
@@ -1101,6 +1399,7 @@ export const App: React.FC = () => {
       <AddNzbModal
         open={addOpen}
         initialFiles={droppedFiles}
+        targetInstanceName={siblings.length > 0 ? activeInstanceName : null}
         categories={categories}
         scripts={scripts}
         onClose={() => {
@@ -1108,7 +1407,7 @@ export const App: React.FC = () => {
           setDroppedFiles([]);
         }}
         onSuccess={(m) => {
-          toast('success', m);
+          toast('success', activeSibling ? `[${activeInstanceName}] ${m}` : m);
           refreshQueue();
         }}
         onError={(m) => toast('error', m)}
@@ -1118,6 +1417,7 @@ export const App: React.FC = () => {
         open={paletteOpen}
         paused={paused}
         seasonOrder={seasonOrder}
+        hasFleet={siblings.length > 0}
         onClose={() => setPaletteOpen(false)}
         onNavigate={setPage}
         onOpenAdd={() => setAddOpen(true)}

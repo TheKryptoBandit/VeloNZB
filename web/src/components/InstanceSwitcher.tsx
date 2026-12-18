@@ -1,8 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Check,
   ChevronDown,
   CircleArrowUp,
   ExternalLink,
+  LayoutDashboard,
   Network,
   RefreshCw,
   Settings,
@@ -12,28 +14,36 @@ import type { InstanceLiveStatus, UiPreferences } from '../api/types';
 import { formatSpeed } from '../utils/format';
 
 interface Props {
-  currentName: string;
-  currentVersion: string;
-  currentSpeedBps: number;
-  currentPaused: boolean;
-  currentQueueCount: number;
-  currentUpdateAvailable: string | null;
+  localName: string;
+  localVersion: string;
+  localSpeedBps: number;
+  localPaused: boolean;
+  localQueueCount: number;
+  localUpdateAvailable: string | null;
+  activeInstanceId: string | null;
+  onFleetPage: boolean;
   siblings: InstanceLiveStatus[];
   speedUnit: UiPreferences['speedUnit'];
+  onOpenFleetDashboard: () => void;
+  onSelectInstance: (instanceId: string | null) => void;
   onRefreshFleet: () => void;
   onManageInstances: () => void;
   onToast: (kind: 'success' | 'error' | 'info', msg: string) => void;
 }
 
 export const InstanceSwitcher: React.FC<Props> = ({
-  currentName,
-  currentVersion,
-  currentSpeedBps,
-  currentPaused,
-  currentQueueCount,
-  currentUpdateAvailable,
+  localName,
+  localVersion,
+  localSpeedBps,
+  localPaused,
+  localQueueCount,
+  localUpdateAvailable,
+  activeInstanceId,
+  onFleetPage,
   siblings,
   speedUnit,
+  onOpenFleetDashboard,
+  onSelectInstance,
   onRefreshFleet,
   onManageInstances,
   onToast,
@@ -59,12 +69,16 @@ export const InstanceSwitcher: React.FC<Props> = ({
   const totalInstances = 1 + siblings.length;
   const totalOnline = 1 + onlineSiblings.length;
   const combinedSpeed =
-    currentSpeedBps + onlineSiblings.reduce((acc, s) => acc + s.speed_bps, 0);
+    localSpeedBps + onlineSiblings.reduce((acc, s) => acc + s.speed_bps, 0);
   const combinedQueue =
-    currentQueueCount + onlineSiblings.reduce((acc, s) => acc + s.queue_count, 0);
+    localQueueCount + onlineSiblings.reduce((acc, s) => acc + s.queue_count, 0);
   const updatableCount =
-    (currentUpdateAvailable ? 1 : 0) +
+    (localUpdateAvailable ? 1 : 0) +
     onlineSiblings.filter((s) => Boolean(s.update_available)).length;
+
+  const activeSibling = activeInstanceId
+    ? siblings.find((s) => s.id === activeInstanceId) || null
+    : null;
 
   const handleCheckAll = async () => {
     setBusy(true);
@@ -114,14 +128,18 @@ export const InstanceSwitcher: React.FC<Props> = ({
         }}
         className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs border transition-colors cursor-pointer"
         style={{
-          backgroundColor: 'var(--velo-bg)',
-          borderColor: open ? 'var(--velo-accent)' : 'var(--velo-border)',
+          backgroundColor: activeSibling
+            ? 'color-mix(in srgb, var(--velo-accent-2) 14%, var(--velo-bg))'
+            : 'var(--velo-bg)',
+          borderColor: open || activeSibling || onFleetPage ? 'var(--velo-accent)' : 'var(--velo-border)',
         }}
-        title="Switch linked VeloNZB instances or view combined fleet status"
+        title="Open Shared Fleet Dashboard or switch active VeloNZB instance in-tab"
       >
         <Network className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--velo-accent)' }} />
-        <span className="font-semibold hidden sm:inline">
-          Fleet ({totalOnline}/{totalInstances})
+        <span className="font-semibold hidden sm:inline max-w-[160px] truncate">
+          {activeSibling
+            ? activeSibling.tab_title || activeSibling.name
+            : `Fleet (${totalOnline}/${totalInstances})`}
         </span>
         {combinedSpeed > 0 && (
           <span className="hidden lg:inline tabular-nums" style={{ color: 'var(--velo-accent)' }}>
@@ -150,34 +168,85 @@ export const InstanceSwitcher: React.FC<Props> = ({
           className="absolute right-0 md:left-0 md:right-auto mt-2 w-80 sm:w-96 velo-card shadow-2xl z-50 overflow-hidden text-xs"
           style={{ borderColor: 'var(--velo-border)' }}
         >
+          {/* Shared Fleet Dashboard Banner CTA */}
           <div
             className="px-3.5 py-2.5 border-b flex items-center justify-between gap-2"
             style={{ borderColor: 'var(--velo-border)', backgroundColor: 'var(--velo-bg)' }}
           >
-            <div>
-              <div className="font-semibold">VeloNZB Fleet</div>
-              <div className="text-[11px] tabular-nums" style={{ color: 'var(--velo-muted)' }}>
-                {totalOnline}/{totalInstances} online · {formatSpeed(combinedSpeed, speedUnit)} ·{' '}
-                {combinedQueue} queued
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                onOpenFleetDashboard();
+              }}
+              className="flex items-center gap-2.5 text-left min-w-0 flex-1 group cursor-pointer"
+            >
+              <div
+                className="h-8 w-8 rounded-lg flex items-center justify-center shrink-0"
+                style={{
+                  backgroundColor: 'color-mix(in srgb, var(--velo-accent) 16%, transparent)',
+                  color: 'var(--velo-accent)',
+                }}
+              >
+                <LayoutDashboard className="h-4 w-4" />
               </div>
-            </div>
+              <div className="min-w-0">
+                <div className="font-semibold flex items-center gap-1.5 group-hover:underline">
+                  <span>Shared Fleet Dashboard</span>
+                  {onFleetPage && (
+                    <span
+                      className="velo-badge !text-[10px] !py-0"
+                      style={{
+                        backgroundColor: 'color-mix(in srgb, var(--velo-accent) 18%, transparent)',
+                        color: 'var(--velo-accent)',
+                      }}
+                    >
+                      Active
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] tabular-nums" style={{ color: 'var(--velo-muted)' }}>
+                  {totalOnline}/{totalInstances} online · {formatSpeed(combinedSpeed, speedUnit)} ·{' '}
+                  {combinedQueue} queued
+                </div>
+              </div>
+            </button>
             <button
               type="button"
               onClick={onRefreshFleet}
-              className="velo-btn !p-1.5"
+              className="velo-btn !p-1.5 shrink-0"
               title="Refresh fleet status"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
             </button>
           </div>
 
+          <div
+            className="px-3.5 py-1.5 text-[10px] uppercase tracking-wider font-semibold"
+            style={{ color: 'var(--velo-muted)', backgroundColor: 'var(--velo-surface)' }}
+          >
+            Switch Instance In-Tab
+          </div>
+
           <div className="divide-y max-h-80 overflow-y-auto" style={{ borderColor: 'var(--velo-border)' }}>
-            {/* Current instance */}
-            <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+            {/* Local Host Instance */}
+            <div
+              onClick={() => {
+                setOpen(false);
+                onSelectInstance(null);
+              }}
+              className="px-3.5 py-2.5 flex items-center justify-between gap-2 hover:bg-white/[0.03] cursor-pointer"
+              style={{
+                backgroundColor:
+                  activeInstanceId === null && !onFleetPage
+                    ? 'color-mix(in srgb, var(--velo-accent) 8%, transparent)'
+                    : undefined,
+              }}
+            >
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-1.5">
                   <span className="h-2 w-2 rounded-full bg-emerald-400 shrink-0" />
-                  <span className="font-semibold truncate">{currentName}</span>
+                  <span className="font-semibold truncate">{localName}</span>
                   <span
                     className="velo-badge !text-[10px] !py-0"
                     style={{
@@ -185,69 +254,101 @@ export const InstanceSwitcher: React.FC<Props> = ({
                       color: 'var(--velo-accent)',
                     }}
                   >
-                    Current
+                    Host
                   </span>
-                  <span className="font-mono text-[10px] opacity-60">v{currentVersion}</span>
+                  <span className="font-mono text-[10px] opacity-60">v{localVersion}</span>
                 </div>
                 <div className="text-[11px] tabular-nums mt-0.5 pl-3.5" style={{ color: 'var(--velo-muted)' }}>
-                  {currentPaused ? 'Paused' : formatSpeed(currentSpeedBps, speedUnit)} ·{' '}
-                  {currentQueueCount} queued
+                  {localPaused ? 'Paused' : formatSpeed(localSpeedBps, speedUnit)} ·{' '}
+                  {localQueueCount} queued
                 </div>
               </div>
-              {currentUpdateAvailable && (
-                <span className="velo-badge !text-[10px] bg-emerald-500/20 text-emerald-300 shrink-0">
-                  v{currentUpdateAvailable}
-                </span>
-              )}
+              <div className="flex items-center gap-1.5 shrink-0">
+                {localUpdateAvailable && (
+                  <span className="velo-badge !text-[10px] bg-emerald-500/20 text-emerald-300">
+                    v{localUpdateAvailable}
+                  </span>
+                )}
+                {activeInstanceId === null && !onFleetPage && (
+                  <Check className="h-3.5 w-3.5" style={{ color: 'var(--velo-accent)' }} />
+                )}
+              </div>
             </div>
 
-            {/* Linked sibling instances */}
-            {siblings.map((s) => (
-              <div
-                key={s.id}
-                className="px-3.5 py-2.5 flex items-center justify-between gap-2 hover:bg-white/[0.02]"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
-                    <span
-                      className={`h-2 w-2 rounded-full shrink-0 ${
-                        s.online ? 'bg-emerald-400' : 'bg-rose-400'
-                      }`}
-                    />
-                    <span className="font-semibold truncate">{s.tab_title || s.name}</span>
-                    {s.version && (
-                      <span className="font-mono text-[10px] opacity-60">v{s.version}</span>
-                    )}
-                    {s.update_available && (
-                      <span className="velo-badge !text-[10px] !py-0 bg-emerald-500/20 text-emerald-300">
-                        v{s.update_available}
-                      </span>
-                    )}
+            {/* Linked Sibling Instances */}
+            {siblings.map((s) => {
+              const isSelected = activeInstanceId === s.id && !onFleetPage;
+              return (
+                <div
+                  key={s.id}
+                  onClick={() => {
+                    if (!s.online) {
+                      onToast('error', `${s.name} is offline: ${s.error || 'unreachable'}`);
+                      return;
+                    }
+                    setOpen(false);
+                    onSelectInstance(s.id);
+                  }}
+                  className={`px-3.5 py-2.5 flex items-center justify-between gap-2 ${
+                    s.online ? 'hover:bg-white/[0.03] cursor-pointer' : 'opacity-75'
+                  }`}
+                  style={{
+                    backgroundColor: isSelected
+                      ? 'color-mix(in srgb, var(--velo-accent) 10%, transparent)'
+                      : undefined,
+                  }}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        className={`h-2 w-2 rounded-full shrink-0 ${
+                          s.online ? 'bg-emerald-400' : 'bg-rose-400'
+                        }`}
+                      />
+                      <span className="font-semibold truncate">{s.tab_title || s.name}</span>
+                      {s.version && (
+                        <span className="font-mono text-[10px] opacity-60">v{s.version}</span>
+                      )}
+                      {s.update_available && (
+                        <span className="velo-badge !text-[10px] !py-0 bg-emerald-500/20 text-emerald-300">
+                          v{s.update_available}
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      className="text-[11px] tabular-nums mt-0.5 pl-3.5 truncate"
+                      style={{ color: 'var(--velo-muted)' }}
+                    >
+                      {s.online ? (
+                        <>
+                          {s.paused ? 'Paused' : formatSpeed(s.speed_bps, speedUnit)} ·{' '}
+                          {s.queue_count} queued · {s.active_connections}/{s.total_connections} conn
+                        </>
+                      ) : (
+                        <span className="text-rose-400" title={s.error || undefined}>
+                          {s.error || 'Offline'}
+                        </span>
+                      )}
+                    </div>
                   </div>
-                  <div className="text-[11px] tabular-nums mt-0.5 pl-3.5 truncate" style={{ color: 'var(--velo-muted)' }}>
-                    {s.online ? (
-                      <>
-                        {s.paused ? 'Paused' : formatSpeed(s.speed_bps, speedUnit)} · {s.queue_count}{' '}
-                        queued · {s.active_connections}/{s.total_connections} conn
-                      </>
-                    ) : (
-                      <span className="text-rose-400" title={s.error || undefined}>
-                        {s.error || 'Offline'}
-                      </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {isSelected && (
+                      <Check className="h-3.5 w-3.5" style={{ color: 'var(--velo-accent)' }} />
                     )}
+                    <a
+                      href={s.web_url || s.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      onClick={(e) => e.stopPropagation()}
+                      className="velo-btn !p-1"
+                      title={`Pop out ${s.tab_title || s.name} in a new tab`}
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
                   </div>
                 </div>
-                <a
-                  href={s.web_url || s.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="velo-btn !py-1 !px-2 !text-[11px] shrink-0"
-                  title={`Open ${s.tab_title || s.name} (${s.web_url || s.url})`}
-                >
-                  Open <ExternalLink className="h-3 w-3" />
-                </a>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           <div
@@ -282,7 +383,7 @@ export const InstanceSwitcher: React.FC<Props> = ({
               }}
               className="velo-btn !py-1 !px-2 !text-[11px]"
             >
-              <Settings className="h-3 w-3" /> Manage
+              <Settings className="h-3 w-3" /> Configure
             </button>
           </div>
         </div>
