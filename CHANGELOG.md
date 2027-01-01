@@ -5,6 +5,12 @@ All notable changes to **VeloNZB** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2027-01-01
+
+### Fixed
+- **NNTP `451` DMCA / Legal Takedown Handling:** Treated non-standard NNTP `451` responses (used by Giganews and other providers for DMCA-removed articles) as missing articles (`BodyResult::Missing` / `STAT` missing) alongside `430`, `423`, and `420`. Prevents `451` responses from falsely triggering `NntpProtocol` errors, downgrading pipelining to `1x`, or tripping the server circuit breaker and stalling queues.
+- **Stale Reused Socket EOF Handling:** Extended `is_stale_idle_close` to recognize clean server-side keep-alive EOF (`server closed connection`) on reused pooled connections so idle disconnects recycle cleanly without penalizing server health or pipelining depth.
+
 ## [0.5.0] - 2026-12-18
 
 ### Added

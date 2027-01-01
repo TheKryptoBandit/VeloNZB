@@ -2882,7 +2882,9 @@ impl DownloadManager {
                                     | std::io::ErrorKind::BrokenPipe
                                     | std::io::ErrorKind::ConnectionAborted
                             )
-                    );
+                    )
+                    || (was_reused
+                        && matches!(e, VeloError::NntpProtocol(ref msg) if msg == "server closed connection"));
 
                 if is_stale_idle_close {
                     // Server silently closed an idle keep-alive/TLS socket without close_notify;

@@ -281,7 +281,7 @@ impl NntpConnection {
                     let data = self.read_multiline_dot_unstuffed().await?;
                     results.push(BodyResult::Found(data));
                 }
-                430 | 423 | 420 => {
+                code if is_missing_article_code(code) => {
                     results.push(BodyResult::Missing);
                 }
                 _ if is_transient_body_error(code, &msg) => {
@@ -314,7 +314,7 @@ impl NntpConnection {
         self.last_used = Instant::now();
         match code {
             223 => Ok(true),
-            430 | 423 | 420 => Ok(false),
+            code if is_missing_article_code(code) => Ok(false),
             _ if is_transient_body_error(code, &msg) => Err(VeloError::ServerUnavailable(format!(
                 "NNTP transient STAT response: {code} {msg}"
             ))),
@@ -649,6 +649,15 @@ impl NntpPool {
     }
 }
 
+/// NNTP status codes indicating a permanently missing/unavailable article for `BODY`/`STAT`.
+/// - `430`: No article with that message-id (RFC 3977)
+/// - `423`: No article with that number
+/// - `420`: Current article number is invalid
+/// - `451`: Unavailable for legal reasons / DMCA takedown (used by Giganews et al.)
+fn is_missing_article_code(code: u16) -> bool {
+    matches!(code, 430 | 423 | 420 | 451)
+}
+
 fn is_transient_body_error(code: u16, msg: &str) -> bool {
     if matches!(code, 400 | 502 | 503 | 504) {
         return true;
@@ -714,6 +723,13 @@ mod tests {
         assert!(!is_transient_body_error(500, "Command not recognized"));
         assert!(!is_transient_body_error(500, "Unknown command"));
         assert!(!is_transient_body_error(501, "Syntax error"));
+
+        assert!(is_missing_article_code(430));
+        assert!(is_missing_article_code(423));
+        assert!(is_missing_article_code(420));
+        assert!(is_missing_article_code(451));
+        assert!(!is_missing_article_code(222));
+        assert!(!is_missing_article_code(503));
     }
 
     #[tokio::test]
@@ -740,17 +756,24 @@ mod tests {
             assert_eq!(line.trim(), "AUTHINFO PASS secret");
             reader.get_mut().write_all(b"281 ok\r\n").await.unwrap();
 
-            // Read 2 pipelined BODY requests before responding
+            // Read 3 pipelined BODY requests before responding
             let mut b1 = String::new();
             let mut b2 = String::new();
+            let mut b3 = String::new();
             reader.read_line(&mut b1).await.unwrap();
             reader.read_line(&mut b2).await.unwrap();
+            reader.read_line(&mut b3).await.unwrap();
             assert_eq!(b1.trim(), "BODY <seg1@test>");
             assert_eq!(b2.trim(), "BODY <missing@test>");
+            assert_eq!(b3.trim(), "BODY <dmca@test>");
 
             reader
                 .get_mut()
-                .write_all(b"222 0 <seg1@test> body\r\nhello\r\n..dotline\r\n.\r\n430 no such article\r\n")
+                .write_all(
+                    b"222 0 <seg1@test> body\r\nhello\r\n..dotline\r\n.\r\n\
+                      430 no such article\r\n\
+                      451 0 <dmca@test>\r\n",
+                )
                 .await
                 .unwrap();
             reader.get_mut().flush().await.unwrap();
@@ -767,15 +790,16 @@ mod tests {
 
         let mut conn = NntpConnection::connect(&cfg).await.unwrap();
         let res = conn
-            .fetch_bodies_pipelined(&["seg1@test", "missing@test"])
+            .fetch_bodies_pipelined(&["seg1@test", "missing@test", "dmca@test"])
             .await
             .unwrap();
-        assert_eq!(res.len(), 2);
+        assert_eq!(res.len(), 3);
         match &res[0] {
             BodyResult::Found(bytes) => assert_eq!(bytes, b"hello\r\n.dotline\r\n"),
             BodyResult::Missing => panic!("expected body"),
         }
         assert!(matches!(res[1], BodyResult::Missing));
+        assert!(matches!(res[2], BodyResult::Missing));
         conn.quit().await;
         server.await.unwrap();
     }
